@@ -2,8 +2,8 @@
 
 ## TBD
 
-- Added `--allow none` for one-shot Claude and Codex runs: the agent only answers the prompt, with tools off and user config, MCP servers, hooks, skills and plugins skipped. Other agents, `--tmux`, `--role`/`--run` and Codex `--profile` are rejected instead of running with tools.
-- Added `--output-schema <path>` for local one-shot Claude and Codex runs, so the final message is JSON that follows the given JSON Schema.
+- Added `--allow none` for one-shot Claude and Codex runs: the agent only answers the prompt, with tools off and user config, MCP servers, hooks, skills and plugins skipped. Claude prompts go in on stdin with `@path` file mentions off, so prompt text cannot become an option or pull in files. Other agents, `--tmux`, `send`, `--role`/`--run`, `run` commands and Codex `--profile` are rejected instead of running with tools.
+- Added `--output-schema <path>` for local one-shot Claude and Codex runs, so the final message is JSON that follows the given JSON Schema (for Claude, its validated structured output).
 
 ## 0.6.1 - 2026-08-12
 

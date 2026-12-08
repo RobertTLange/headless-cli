@@ -3190,6 +3190,13 @@ function resolveOutputSchemaFile(parsed: ParsedArgs): string | undefined {
 }
 
 function validateCronAddCliOptions(parsed: ParsedArgs): void {
+  // Each scheduled run is validated again, but a job that can never run should not be recorded.
+  if (parsed.allow === "none" && parsed.agent && !supportsAllowNone(parsed.agent)) {
+    throw new CliError("--allow none is supported only by claude and codex");
+  }
+  if (parsed.allow === "none" && parsed.profile !== undefined) {
+    throw new CliError("--allow none cannot be used with --profile; it skips the Codex user config that defines profiles");
+  }
   if (!parsed.docker && hasDockerOptions(parsed)) {
     throw new CliError("--docker-image, --docker-arg, and --docker-env require --docker");
   }
@@ -3512,6 +3519,13 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
       (parsed.attach || parsed.rename || parsed.send || parsed.check || parsed.list || parsed.showConfig || parsed.dockerCommand || parsed.runCommand)
     ) {
       throw new CliError(outputSchemaScopeMessage);
+    }
+    // These commands never apply --allow; dropping `none` silently would hand the prompt to an agent with tools.
+    if (
+      parsed.allow === "none" &&
+      (parsed.attach || parsed.rename || parsed.send || parsed.check || parsed.list || parsed.dockerCommand || parsed.runCommand)
+    ) {
+      throw new CliError("--allow none can only be used with one-shot claude or codex runs");
     }
     if (parsed.runCommand) {
       if (parsed.sdkFormat && parsed.runCommand !== "list" && parsed.runCommand !== "view") {

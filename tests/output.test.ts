@@ -68,6 +68,14 @@ test("extracts final Claude assistant message from result JSON trace", () => {
   assert.equal(extractFinalMessage("claude", trace), "final claude result answer");
 });
 
+test("prefers Claude's structured output over the result text", () => {
+  const structured = { items: [{ id: "0", text: "ok" }] };
+  for (const result of ["", "Here is the answer.", JSON.stringify(structured)]) {
+    const trace = JSON.stringify({ type: "result", subtype: "success", result, structured_output: structured });
+    assert.equal(extractFinalMessage("claude", trace), JSON.stringify(structured));
+  }
+});
+
 test("extracts final Cursor assistant message from stream JSON trace", () => {
   const trace = JSON.stringify({
     type: "assistant",

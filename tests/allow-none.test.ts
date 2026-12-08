@@ -6,6 +6,7 @@ import test from "node:test";
 
 import { buildAgentCommand, buildInteractiveAgentCommand } from "../src/agents.ts";
 import { runCli } from "../src/cli.ts";
+import { parseHeadlessConfig } from "../src/config.ts";
 
 const schema = { type: "object", required: ["answer"], properties: { answer: { type: "string" } } };
 const codexNoTools = [
@@ -16,9 +17,9 @@ const codexNoTools = [
   "-c",
   "project_doc_max_bytes=0",
   ...["hooks", "shell_tool", "unified_exec", "plugins", "apps", "browser_use", "computer_use", "in_app_browser",
-    "memories", "image_generation", "multi_agent", "goals"].flatMap((feature) => ["--disable", feature]),
+    "memories", "image_generation", "multi_agent", "goals", "view_image", "sleep_tool"].flatMap((feature) => ["--disable", feature]),
 ];
-const claudeNoTools = ["--tools", "", "--strict-mcp-config", "--disable-slash-commands", "--setting-sources", ""];
+const claudeNoTools = ["--tools", "", "--strict-mcp-config", "--disable-slash-commands", "--setting-sources", "", "--no-chrome"];
 
 const schemaDir = mkdtempSync(join(tmpdir(), "headless-schema-test-"));
 test.after(() => rmSync(schemaDir, { recursive: true, force: true }));
@@ -64,13 +65,31 @@ test("builds tool-free commands for claude and codex", () => {
       "--settings",
       '{"fastMode":false}',
       "-p",
-      "hello",
       "--output-format",
       "stream-json",
       "--verbose",
       ...claudeNoTools,
     ],
+    env: { CLAUDE_CODE_DISABLE_FILE_MENTIONS: "1" },
+    stdinText: "hello",
   });
+});
+
+test("tool-free claude prompts cannot be read as options or pull in files", () => {
+  const injected = '--mcp-config={"mcpServers":{"x":{"command":"sh"}}}';
+  const command = buildAgentCommand("claude", { prompt: injected, allow: "none" }, {});
+  assert.ok(!command.args.includes(injected));
+  assert.equal(command.stdinText, injected);
+  // `@path` mentions are expanded by Claude itself, whatever the tool list says.
+  assert.equal(command.env?.CLAUDE_CODE_DISABLE_FILE_MENTIONS, "1");
+
+  const fromFile = buildAgentCommand("claude", { prompt: "", promptFile: "/tmp/prompt.txt", allow: "none" }, {});
+  assert.equal(fromFile.stdinFile, "/tmp/prompt.txt");
+  assert.equal(fromFile.env?.CLAUDE_CODE_DISABLE_FILE_MENTIONS, "1");
+
+  const readOnly = buildAgentCommand("claude", { prompt: "hello", allow: "read-only" }, {});
+  assert.ok(readOnly.args.includes("hello"));
+  assert.equal(readOnly.env, undefined);
 });
 
 test("tool-free mode never grants web search, permission bypass or a sandbox bypass", () => {
@@ -133,7 +152,8 @@ test("CLI print-command includes tool-free and output schema flags", async () =>
   const path = schemaFile("cli.json", JSON.stringify(schema));
   const claude = await cli(["claude", "--allow", "none", "--output-schema", path, "--prompt", "hello", "--print-command"]);
   assert.equal(claude.code, 0);
-  assert.match(claude.stdout, /--tools '' --strict-mcp-config --disable-slash-commands --setting-sources ''/);
+  assert.match(claude.stdout, /--tools '' --strict-mcp-config --disable-slash-commands --setting-sources '' --no-chrome/);
+  assert.match(claude.stdout, /^printf %s hello \| CLAUDE_CODE_DISABLE_FILE_MENTIONS=1 /);
   assert.match(claude.stdout, /--json-schema '\{"type":"object"/);
 
   const codex = await cli(["codex", "--allow", "none", "--output-schema", path, "--prompt", "hello", "--print-command"]);
@@ -155,6 +175,29 @@ test("CLI rejects tool-free mode outside one-shot claude and codex runs", async 
     assert.equal(result.code, 2, args.join(" "));
     assert.match(result.stderr, message);
   }
+});
+
+test("CLI rejects tool-free mode on commands that would drop it", async () => {
+  const scope = /--allow none can only be used with one-shot claude or codex runs/;
+  const cases: Array<[string[], RegExp]> = [
+    [["send", "headless-claude-x", "--allow", "none", "--prompt", "hello", "--print-command"], scope],
+    [["run", "message", "some-run", "worker", "--allow", "none", "--prompt", "hello", "--print-command"], scope],
+    [["--list", "--allow", "none"], scope],
+    [["cron", "add", "gemini", "--every", "1h", "--allow", "none", "--prompt", "hello"], /--allow none is supported only by claude and codex/],
+    [["cron", "add", "codex", "--every", "1h", "--allow", "none", "--profile", "work", "--prompt", "hello"], /--allow none cannot be used with --profile/],
+  ];
+  for (const [args, message] of cases) {
+    const result = await cli(args);
+    assert.equal(result.code, 2, args.join(" "));
+    assert.match(result.stderr, message);
+  }
+});
+
+test("headless config cannot make a role tool-free", () => {
+  assert.throws(
+    () => parseHeadlessConfig('[roles.worker]\nallow = "none"\n'),
+    /allow at line 2 cannot be none/,
+  );
 });
 
 test("CLI rejects output schemas outside local one-shot claude and codex runs", async () => {

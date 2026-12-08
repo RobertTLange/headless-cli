@@ -25,11 +25,21 @@ export const DEFAULT_PI_MODEL = BUILTIN_AGENT_DEFAULTS.pi.model ?? "openai-codex
 const claudeReadOnlyTools = "Read,Grep,Glob,LS,WebFetch,WebSearch";
 // `--allow none`: the agent only answers the prompt. Besides switching the built-in tools off, each harness also
 // skips whatever could add tools back (user/project settings, MCP servers, hooks, skills, plugins).
-// Claude is left with no tools. Codex has no switch for a few built-ins: apply_patch (refused by the read-only
-// sandbox), view_image (image files only) and its script sandbox (no filesystem, process or network access).
+// Claude is left with no tools. Codex has no switch for two built-ins: apply_patch (refused by the read-only
+// sandbox) and its script sandbox (no filesystem, process or network access).
 const toolFreeAgents: AgentName[] = ["claude", "codex"];
 const outputSchemaAgents: AgentName[] = ["claude", "codex"];
-const claudeNoToolsArgs = ["--tools", "", "--strict-mcp-config", "--disable-slash-commands", "--setting-sources", ""];
+const claudeNoToolsArgs = [
+  "--tools",
+  "",
+  "--strict-mcp-config",
+  "--disable-slash-commands",
+  "--setting-sources",
+  "",
+  "--no-chrome",
+];
+// Claude expands `@path` in the prompt into the file's contents whatever the tool list says.
+const claudeNoToolsEnv: Env = { CLAUDE_CODE_DISABLE_FILE_MENTIONS: "1" };
 const codexNoToolsFeatures = [
   "hooks",
   "shell_tool",
@@ -43,6 +53,8 @@ const codexNoToolsFeatures = [
   "image_generation",
   "multi_agent",
   "goals",
+  "view_image",
+  "sleep_tool",
 ];
 const codexNoToolsArgs = [
   "--ignore-user-config",
@@ -328,8 +340,14 @@ export function readOutputSchema(path: string): string {
   return JSON.stringify(schema);
 }
 
-function buildClaudeCommand(args: string[], env: Env, extra?: Pick<BuiltCommand, "stdinFile">): BuiltCommand {
-  return { ...commandWithOptionalEnv(claudeCommand(env), args, claudeEnv(env)), ...extra };
+function buildClaudeCommand(
+  args: string[],
+  env: Env,
+  allow: AllowMode | undefined,
+  extra?: Pick<BuiltCommand, "stdinFile" | "stdinText">,
+): BuiltCommand {
+  const commandEnv = allow === "none" ? { ...claudeEnv(env), ...claudeNoToolsEnv } : claudeEnv(env);
+  return { ...commandWithOptionalEnv(claudeCommand(env), args, commandEnv), ...extra };
 }
 
 function buildClaude(options: BuildOptions, env: Env): BuiltCommand {
@@ -346,14 +364,16 @@ function buildClaude(options: BuildOptions, env: Env): BuiltCommand {
     args.push(...withClaudeEffort([], options.reasoningEffort));
     args.push(...withClaudeAllow([], options.allow));
     args.push(...withClaudeOutputSchema([], options.outputSchemaFile));
-    return buildClaudeCommand(args, env, { stdinFile: options.promptFile });
+    return buildClaudeCommand(args, env, options.allow, { stdinFile: options.promptFile });
   }
 
-  args.push(options.prompt, "--output-format", "stream-json", "--verbose");
+  // Tool-free prompts are text the caller does not control: on stdin they cannot be read as a Claude option.
+  const promptOnStdin = options.allow === "none";
+  args.push(...(promptOnStdin ? [] : [options.prompt]), "--output-format", "stream-json", "--verbose");
   args.push(...withClaudeEffort([], options.reasoningEffort));
   args.push(...withClaudeAllow([], options.allow));
   args.push(...withClaudeOutputSchema([], options.outputSchemaFile));
-  return buildClaudeCommand(args, env);
+  return buildClaudeCommand(args, env, options.allow, promptOnStdin ? { stdinText: options.prompt } : undefined);
 }
 
 function codexModel(options: BuildOptions, env: Env): string | undefined {
@@ -638,7 +658,7 @@ const harnesses: Record<AgentName, AgentHarness> = {
       args.push(...withClaudeEffort([], options.reasoningEffort));
       args.push(...withClaudeAllow([], options.allow));
       args.push(options.prompt);
-      return buildClaudeCommand(args, env);
+      return buildClaudeCommand(args, env, options.allow);
     },
   },
   codex: {

@@ -170,6 +170,11 @@ function candidateFromRecord(record: JsonRecord, agent: AgentName): string {
     if (contentText) return contentText;
   }
 
+  // With an output schema Claude reports the validated object here; its `result` text is only a copy that may be absent.
+  if (agent === "claude" && rowType === "result" && typeof record.structured_output === "object" && record.structured_output !== null) {
+    return JSON.stringify(record.structured_output);
+  }
+
   for (const field of ["result", "response", "final_message", "finalMessage", "final_answer", "finalAnswer", "output"]) {
     const text = asString(record[field]).trim();
     if (
