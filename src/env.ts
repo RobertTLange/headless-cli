@@ -34,6 +34,11 @@ export interface ForwardedEnvEntry {
   actualValue?: string;
 }
 
+const protectedCommandEnvNames = new Set([
+  "CLAUDE_CODE_DISABLE_FILE_MENTIONS",
+  "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+]);
+
 export function collectForwardedEnvEntries(env: Env, commandEnv: Env | undefined, explicitEnv: string[]): ForwardedEnvEntry[] {
   const entries = new Map<string, ForwardedEnvEntry>();
   for (const name of defaultForwardedEnvNames) {
@@ -59,7 +64,11 @@ export function collectForwardedEnvEntries(env: Env, commandEnv: Env | undefined
     }
   }
   for (const [name, value] of Object.entries(commandEnv ?? {})) {
-    if (value === undefined) entries.delete(name);
+    if (value === undefined) {
+      entries.delete(name);
+    } else if (protectedCommandEnvNames.has(name)) {
+      entries.set(name, { name, value: `${name}=${value}`, actualValue: value });
+    }
   }
   return [...entries.values()];
 }

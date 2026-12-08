@@ -22,6 +22,7 @@ import { fileURLToPath } from "node:url";
 import { PiCompletionObserver } from "./pi-completion.js";
 
 import {
+  assertClaudeToolFreeVersion,
   buildAgentCommand,
   buildInteractiveOpencodeRun,
   buildInteractiveAgentCommand,
@@ -3250,7 +3251,7 @@ function validateCronCliOptions(parsed: ParsedArgs): void {
 
 const outputSchemaScopeMessage = "--output-schema can only be used with one-shot claude or codex runs";
 
-// `--allow none` is a plain question-and-answer call: nothing to coordinate, attach to, or keep a Codex profile for.
+// `--allow none` is a plain question-and-answer call: nothing to coordinate, attach to, persist, or run in a stale container image.
 function validateAllowNone(parsed: ParsedArgs, allow: AllowMode | undefined, profile: string | undefined): void {
   if (allow !== "none") {
     return;
@@ -3261,6 +3262,12 @@ function validateAllowNone(parsed: ParsedArgs, allow: AllowMode | undefined, pro
   }
   if (parsed.tmux) {
     throw new CliError("--allow none cannot be used with --tmux");
+  }
+  if (parsed.docker || parsed.modal) {
+    throw new CliError("--allow none cannot be used with --docker or --modal");
+  }
+  if (parsed.sessionAlias !== undefined) {
+    throw new CliError("--allow none cannot be used with --session");
   }
   if (parsed.role !== undefined || parsed.runId !== undefined) {
     throw new CliError("--allow none cannot be used with --role or --run; run nodes need tools to report status");
@@ -3295,6 +3302,9 @@ function validateCronAddCliOptions(parsed: ParsedArgs): void {
   // Each scheduled run is validated again, but a job that can never run should not be recorded.
   if (parsed.allow === "none" && parsed.agent && !supportsAllowNone(parsed.agent)) {
     throw new CliError("--allow none is supported only by claude and codex");
+  }
+  if (parsed.allow === "none" && (parsed.docker || parsed.modal)) {
+    throw new CliError("--allow none cannot be used with --docker or --modal");
   }
   if (parsed.allow === "none" && parsed.profile !== undefined) {
     throw new CliError("--allow none cannot be used with --profile; it skips the Codex user config that defines profiles");
@@ -3650,7 +3660,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
     // These commands never apply --allow; dropping `none` silently would hand the prompt to an agent with tools.
     if (
       parsed.allow === "none" &&
-      (parsed.attach || parsed.rename || parsed.send || parsed.check || parsed.list || parsed.dockerCommand || parsed.runCommand)
+      (parsed.attach || parsed.rename || parsed.send || parsed.check || parsed.list || parsed.showConfig || parsed.dockerCommand || parsed.runCommand)
     ) {
       throw new CliError("--allow none can only be used with one-shot claude or codex runs");
     }
@@ -4600,6 +4610,14 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
         : command;
       stdout(parsed.json ? renderPrintCommandJson(parsed.agent, configuredDefaults, env, printableCommand, effectiveProfile) : `${quoteCommand(printableCommand)}\n`);
       return 0;
+    }
+
+    if (parsed.agent === "claude" && allow === "none") {
+      try {
+        assertClaudeToolFreeVersion(initialBilling.env);
+      } catch (error) {
+        throw new CliError(errorMessage(error));
+      }
     }
 
     const sdkTraceWriter =

@@ -1,25 +1,63 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { buildAgentCommand, buildInteractiveAgentCommand } from "../src/agents.ts";
+import {
+  assertClaudeToolFreeVersion,
+  buildAgentCommand,
+  buildInteractiveAgentCommand,
+  parseClaudeVersion,
+} from "../src/agents.ts";
 import { runCli } from "../src/cli.ts";
 import { parseHeadlessConfig } from "../src/config.ts";
+import { handleCronCommand } from "../src/cron-commands.ts";
+import { collectForwardedEnvEntries } from "../src/env.ts";
 
 const schema = { type: "object", required: ["answer"], properties: { answer: { type: "string" } } };
 const codexNoTools = [
+  "--ephemeral",
   "--ignore-user-config",
   "--ignore-rules",
   "-c",
   'web_search="disabled"',
   "-c",
   "project_doc_max_bytes=0",
-  ...["hooks", "shell_tool", "unified_exec", "plugins", "apps", "browser_use", "computer_use", "in_app_browser",
-    "memories", "image_generation", "multi_agent", "goals", "view_image", "sleep_tool"].flatMap((feature) => ["--disable", feature]),
+  ...[
+    "hooks",
+    "shell_tool",
+    "unified_exec",
+    "plugins",
+    "apps",
+    "browser_use",
+    "browser_use_external",
+    "browser_use_full_cdp_access",
+    "computer_use",
+    "in_app_browser",
+    "in_app_local_automation",
+    "memories",
+    "image_generation",
+    "multi_agent",
+    "goals",
+    "view_image",
+    "sleep_tool",
+    "skill_search",
+    "skill_mcp_dependency_install",
+    "remote_plugin",
+    "code_mode_host",
+  ].flatMap((feature) => ["--disable", feature]),
 ];
-const claudeNoTools = ["--tools", "", "--strict-mcp-config", "--disable-slash-commands", "--setting-sources", "", "--no-chrome"];
+const claudeNoTools = [
+  "--tools",
+  "",
+  "--strict-mcp-config",
+  "--disable-slash-commands",
+  "--setting-sources",
+  "",
+  "--no-chrome",
+  "--no-session-persistence",
+];
 
 const schemaDir = mkdtempSync(join(tmpdir(), "headless-schema-test-"));
 test.after(() => rmSync(schemaDir, { recursive: true, force: true }));
@@ -41,6 +79,7 @@ test("builds tool-free commands for claude and codex", () => {
   assert.deepEqual(buildAgentCommand("codex", { prompt: "hello", allow: "none" }, {}), {
     command: "codex",
     args: [
+      "--no-daemon",
       "--sandbox",
       "read-only",
       "--ask-for-approval",
@@ -60,15 +99,22 @@ test("builds tool-free commands for claude and codex", () => {
     args: [
       "--model",
       "claude-opus-4-6",
+      "--settings",
+      '{"autoMemoryEnabled":false}',
       "-p",
       "--output-format",
       "stream-json",
       "--verbose",
       ...claudeNoTools,
     ],
-    env: { CLAUDE_CODE_DISABLE_FILE_MENTIONS: "1" },
+    env: {
+      CLAUDE_CODE_DISABLE_FILE_MENTIONS: "1",
+      CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
+    },
     stdinText: "hello",
   });
+  const claudeFast = buildAgentCommand("claude", { prompt: "hello", allow: "none", fast: true }, {});
+  assert.equal(claudeFast.args[claudeFast.args.indexOf("--settings") + 1], '{"fastMode":true,"autoMemoryEnabled":false}');
 });
 
 test("tool-free claude prompts cannot be read as options or pull in files", () => {
@@ -107,6 +153,14 @@ test("tool-free mode fails closed where it cannot be enforced", () => {
   assert.throws(
     () => buildAgentCommand("codex", { prompt: "hello", allow: "none", profile: "work" }, {}),
     /--allow none cannot be used with --profile/,
+  );
+  assert.throws(
+    () => buildAgentCommand("claude", { prompt: "hello", allow: "none", sessionMode: "resume", sessionId: "abc" }, {}),
+    /--allow none cannot be used with --session/,
+  );
+  assert.throws(
+    () => buildAgentCommand("codex", { prompt: "hello", allow: "none", sessionAlias: "chat" }, {}),
+    /--allow none cannot be used with --session/,
   );
   for (const agent of ["claude", "codex"] as const) {
     assert.throws(
@@ -148,14 +202,16 @@ test("CLI print-command includes tool-free and output schema flags", async () =>
   const path = schemaFile("cli.json", JSON.stringify(schema));
   const claude = await cli(["claude", "--allow", "none", "--output-schema", path, "--prompt", "hello", "--print-command"]);
   assert.equal(claude.code, 0);
-  assert.match(claude.stdout, /--tools '' --strict-mcp-config --disable-slash-commands --setting-sources '' --no-chrome/);
-  assert.match(claude.stdout, /^printf %s hello \| CLAUDE_CODE_DISABLE_FILE_MENTIONS=1 /);
+  assert.match(claude.stdout, /--tools '' --strict-mcp-config --disable-slash-commands --setting-sources '' --no-chrome --no-session-persistence/);
+  assert.match(claude.stdout, /^printf %s hello \| CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 CLAUDE_CODE_DISABLE_FILE_MENTIONS=1 /);
   assert.match(claude.stdout, /--json-schema '\{"type":"object"/);
 
   const codex = await cli(["codex", "--allow", "none", "--output-schema", path, "--prompt", "hello", "--print-command"]);
   assert.equal(codex.code, 0);
-  assert.match(codex.stdout, /--ignore-user-config --ignore-rules/);
+  assert.match(codex.stdout, /--no-daemon --sandbox read-only/);
+  assert.match(codex.stdout, /--ephemeral --ignore-user-config --ignore-rules/);
   assert.match(codex.stdout, /--disable shell_tool/);
+  assert.match(codex.stdout, /--disable skill_search/);
   assert.ok(codex.stdout.includes(`--output-schema ${path}`));
 });
 
@@ -163,6 +219,10 @@ test("CLI rejects tool-free mode outside one-shot claude and codex runs", async 
   const cases: Array<[string[], RegExp]> = [
     [["gemini", "--allow", "none", "--prompt", "hello"], /--allow none is supported only by claude and codex/],
     [["claude", "--allow", "none", "--tmux", "--prompt", "hello"], /--allow none cannot be used with --tmux/],
+    [["claude", "--allow", "none", "--docker", "--prompt", "hello"], /--allow none cannot be used with --docker or --modal/],
+    [["codex", "--allow", "none", "--modal", "--prompt", "hello"], /--allow none cannot be used with --docker or --modal/],
+    [["claude", "--allow", "none", "--session", "chat", "--prompt", "hello"], /--allow none cannot be used with --session/],
+    [["codex", "--allow", "none", "--session", "chat", "--prompt", "hello"], /--allow none cannot be used with --session/],
     [["claude", "--allow", "none", "--role", "worker", "--prompt", "hello"], /--allow none cannot be used with --role or --run/],
     [["codex", "--allow", "none", "--profile", "work", "--prompt", "hello"], /--allow none cannot be used with --profile/],
   ];
@@ -179,7 +239,11 @@ test("CLI rejects tool-free mode on commands that would drop it", async () => {
     [["send", "headless-claude-x", "--allow", "none", "--prompt", "hello", "--print-command"], scope],
     [["run", "message", "some-run", "worker", "--allow", "none", "--prompt", "hello", "--print-command"], scope],
     [["--list", "--allow", "none"], scope],
+    [["gemini", "--show-config", "--allow", "none"], scope],
+    [["claude", "--show-config", "--allow", "none"], scope],
     [["cron", "add", "gemini", "--every", "1h", "--allow", "none", "--prompt", "hello"], /--allow none is supported only by claude and codex/],
+    [["cron", "add", "claude", "--every", "1h", "--allow", "none", "--docker", "--prompt", "hello"], /--allow none cannot be used with --docker or --modal/],
+    [["cron", "add", "codex", "--every", "1h", "--allow", "none", "--modal", "--prompt", "hello"], /--allow none cannot be used with --docker or --modal/],
     [["cron", "add", "codex", "--every", "1h", "--allow", "none", "--profile", "work", "--prompt", "hello"], /--allow none cannot be used with --profile/],
   ];
   for (const [args, message] of cases) {
@@ -187,6 +251,58 @@ test("CLI rejects tool-free mode on commands that would drop it", async () => {
     assert.equal(result.code, 2, args.join(" "));
     assert.match(result.stderr, message);
   }
+});
+
+test("cronAdd validates tool-free restrictions for programmatic callers", async () => {
+  const handlers = { env: {}, stdout: () => undefined, stderr: () => undefined };
+  await assert.rejects(
+    () => handleCronCommand({ command: "add", agent: "gemini", every: "1h", allow: "none", prompt: "hello" }, handlers),
+    /--allow none is supported only by claude and codex/,
+  );
+  await assert.rejects(
+    () => handleCronCommand({ command: "add", agent: "claude", every: "1h", allow: "none", docker: true, prompt: "hello" }, handlers),
+    /--allow none cannot be used with --docker or --modal/,
+  );
+  await assert.rejects(
+    () => handleCronCommand({ command: "add", agent: "codex", every: "1h", allow: "none", profile: "work", prompt: "hello" }, handlers),
+    /--allow none cannot be used with --profile/,
+  );
+});
+
+test("protected tool-free env vars cannot be overridden or unset by explicit env forwarding", () => {
+  const entries = collectForwardedEnvEntries(
+    {},
+    { CLAUDE_CODE_DISABLE_FILE_MENTIONS: "1", CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1" },
+    ["CLAUDE_CODE_DISABLE_FILE_MENTIONS=0", "CLAUDE_CODE_DISABLE_AUTO_MEMORY"],
+  );
+  const byName = new Map(entries.map((entry) => [entry.name, entry]));
+  assert.equal(byName.get("CLAUDE_CODE_DISABLE_FILE_MENTIONS")?.actualValue, "1");
+  assert.equal(byName.get("CLAUDE_CODE_DISABLE_AUTO_MEMORY")?.actualValue, "1");
+});
+
+test("Claude tool-free version check enforces >= 2.1.299", () => {
+  assert.deepEqual(parseClaudeVersion("2.1.319 (Claude Code)\n"), [2, 1, 319]);
+  assert.equal(parseClaudeVersion("unknown"), undefined);
+
+  const makeBin = (name: string, body: string): string => {
+    const binPath = join(schemaDir, name);
+    writeFileSync(binPath, `#!/bin/sh\n${body}\n`);
+    chmodSync(binPath, 0o755);
+    return binPath;
+  };
+  const oldBin = makeBin("claude-old", 'echo "2.1.119 (Claude Code)"');
+  const newBin = makeBin("claude-new", 'echo "2.1.299 (Claude Code)"');
+  const badBin = makeBin("claude-bad", 'echo "not-a-version"');
+
+  assert.doesNotThrow(() => assertClaudeToolFreeVersion({ CLAUDE_BIN: newBin }));
+  assert.throws(
+    () => assertClaudeToolFreeVersion({ CLAUDE_BIN: oldBin }),
+    /--allow none requires Claude Code >= 2\.1\.299 \(found 2\.1\.119\)/,
+  );
+  assert.throws(
+    () => assertClaudeToolFreeVersion({ CLAUDE_BIN: badBin }),
+    /could not determine claude version/,
+  );
 });
 
 test("headless config cannot make a role tool-free", () => {

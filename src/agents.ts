@@ -9,6 +9,7 @@ import type {
   ReasoningEffort,
   WaitTier,
 } from "./types.js";
+import { execFileSync } from "node:child_process";
 import { accessSync, constants, readFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { commandFromCustom, resolveAcpCommand } from "./acp.js";
@@ -37,9 +38,16 @@ const claudeNoToolsArgs = [
   "--setting-sources",
   "",
   "--no-chrome",
+  "--no-session-persistence",
 ];
-// Claude expands `@path` in the prompt into the file's contents whatever the tool list says.
-const claudeNoToolsEnv: Env = { CLAUDE_CODE_DISABLE_FILE_MENTIONS: "1" };
+// Claude expands `@path` in the prompt into the file's contents whatever the tool list says,
+// and loads auto-memory independently of `--setting-sources ""`.
+const claudeNoToolsEnv: Env = {
+  CLAUDE_CODE_DISABLE_FILE_MENTIONS: "1",
+  CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
+};
+const minClaudeToolFreeVersion = [2, 1, 299] as const;
+export const MIN_CLAUDE_TOOL_FREE_VERSION = minClaudeToolFreeVersion.join(".");
 const codexNoToolsFeatures = [
   "hooks",
   "shell_tool",
@@ -47,16 +55,24 @@ const codexNoToolsFeatures = [
   "plugins",
   "apps",
   "browser_use",
+  "browser_use_external",
+  "browser_use_full_cdp_access",
   "computer_use",
   "in_app_browser",
+  "in_app_local_automation",
   "memories",
   "image_generation",
   "multi_agent",
   "goals",
   "view_image",
   "sleep_tool",
+  "skill_search",
+  "skill_mcp_dependency_install",
+  "remote_plugin",
+  "code_mode_host",
 ];
 const codexNoToolsArgs = [
+  "--ephemeral",
   "--ignore-user-config",
   "--ignore-rules",
   "-c",
@@ -103,9 +119,12 @@ function withClaudeEffort(args: string[], effort: ReasoningEffort | undefined): 
   return effort ? [...args, "--effort", effort] : args;
 }
 
-function withClaudeFastMode(args: string[], fast: boolean | undefined): string[] {
-  if (fast === undefined) return args;
-  return [...args, "--settings", JSON.stringify({ fastMode: fast })];
+function withClaudeSettings(args: string[], fast: boolean | undefined, allow: AllowMode | undefined): string[] {
+  const settings: Record<string, boolean> = {};
+  if (fast !== undefined) settings.fastMode = fast;
+  if (allow === "none") settings.autoMemoryEnabled = false;
+  if (Object.keys(settings).length === 0) return args;
+  return [...args, "--settings", JSON.stringify(settings)];
 }
 
 function withCodexServiceTier(args: string[], fast: boolean | undefined): string[] {
@@ -353,7 +372,7 @@ function buildClaudeCommand(
 }
 
 function buildClaude(options: BuildOptions, env: Env): BuiltCommand {
-  const args = withClaudeFastMode(withClaudeModel([], options.model ?? defaultClaudeModel), options.fast);
+  const args = withClaudeSettings(withClaudeModel([], options.model ?? defaultClaudeModel), options.fast, options.allow);
   args.push("-p");
   if (options.sessionMode === "resume" && options.sessionId) {
     args.push("--resume", options.sessionId);
@@ -386,7 +405,7 @@ function buildCodex(options: BuildOptions, env: Env): BuiltCommand {
   const model = codexModel(options, env);
   const args = [
     ...(options.allow === "none"
-      ? ["--sandbox", "read-only", "--ask-for-approval", "never"]
+      ? ["--no-daemon", "--sandbox", "read-only", "--ask-for-approval", "never"]
       : options.allow === "read-only"
         ? ["--sandbox", "read-only", "--ask-for-approval", "never", "--search"]
         : ["--dangerously-bypass-approvals-and-sandbox"]),
@@ -647,7 +666,7 @@ const harnesses: Record<AgentName, AgentHarness> = {
     seedPaths: [".claude.json", ".claude/settings.json", ".claude/.credentials.json", ".claude/auth.json"],
     buildCommand: buildClaude,
     buildInteractiveCommand: (options, env) => {
-      const args = withClaudeFastMode(withClaudeModel([], options.model ?? defaultClaudeModel), options.fast);
+      const args = withClaudeSettings(withClaudeModel([], options.model ?? defaultClaudeModel), options.fast, options.allow);
       if (options.sessionMode === "new" && options.sessionId) {
         args.push("--session-id", options.sessionId);
       }
@@ -749,12 +768,58 @@ export function supportsOutputSchema(name: AgentName): boolean {
   return outputSchemaAgents.includes(name);
 }
 
+export function parseClaudeVersion(output: string): [number, number, number] | undefined {
+  const match = output.match(/(\d+)\.(\d+)\.(\d+)/);
+  if (!match) return undefined;
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+function compareSemver(a: readonly [number, number, number], b: readonly [number, number, number]): number {
+  for (let i = 0; i < 3; i += 1) {
+    if (a[i] !== b[i]) return a[i] - b[i];
+  }
+  return 0;
+}
+
+export function assertClaudeToolFreeVersion(env: Env = process.env): void {
+  let output: string;
+  try {
+    output = execFileSync(claudeCommand(env), ["--version"], {
+      env: env as NodeJS.ProcessEnv,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: 5_000,
+    });
+  } catch {
+    throw new Error(
+      `--allow none requires Claude Code >= ${MIN_CLAUDE_TOOL_FREE_VERSION} (could not determine claude version)`,
+    );
+  }
+  const version = parseClaudeVersion(output);
+  if (!version) {
+    throw new Error(
+      `--allow none requires Claude Code >= ${MIN_CLAUDE_TOOL_FREE_VERSION} (could not determine claude version)`,
+    );
+  }
+  if (compareSemver(version, minClaudeToolFreeVersion) < 0) {
+    throw new Error(
+      `--allow none requires Claude Code >= ${MIN_CLAUDE_TOOL_FREE_VERSION} (found ${version.join(".")}); older versions still expand @path file mentions`,
+    );
+  }
+}
+
 function validateToolFreeOptions(name: AgentName, options: BuildOptions): void {
   if (options.allow === "none" && !supportsAllowNone(name)) {
     throw new Error(`--allow none is supported only by ${toolFreeAgents.join(" and ")}`);
   }
   if (options.allow === "none" && options.profile !== undefined) {
     throw new Error("--allow none cannot be used with --profile; it skips the Codex user config that defines profiles");
+  }
+  if (
+    options.allow === "none" &&
+    (options.sessionMode !== undefined || options.sessionAlias !== undefined || options.sessionId !== undefined)
+  ) {
+    throw new Error("--allow none cannot be used with --session");
   }
   if (options.outputSchemaFile !== undefined && !supportsOutputSchema(name)) {
     throw new Error(`--output-schema is supported only by ${outputSchemaAgents.join(" and ")}`);
