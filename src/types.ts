@@ -2,7 +2,7 @@ export type AgentName = "acp" | "antigravity" | "claude" | "codex" | "cursor" | 
 
 export type PromptFileMode = "argument" | "stdin";
 
-export type AllowMode = "read-only" | "yolo";
+export type AllowMode = "none" | "read-only" | "yolo";
 
 export type ReasoningEffort = "low" | "medium" | "high" | "xhigh";
 
@@ -17,6 +17,10 @@ export interface BuildOptions {
   model?: string;
   profile?: string;
   allow?: AllowMode;
+  // JSON Schema file for the final message; resolved to an absolute path by the CLI.
+  outputSchemaFile?: string;
+  // Pre-validated compact JSON Schema text (avoids double-reading the file for Claude).
+  outputSchemaJson?: string;
   fast?: boolean;
   reasoningEffort?: ReasoningEffort;
   timeoutSeconds?: number;

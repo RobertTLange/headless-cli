@@ -59,6 +59,14 @@ Environment equivalents are also supported: `HEADLESS_ACP_AGENT`, `HEADLESS_ACP_
 
 By default, Headless uses each agent's native auto-approve/bypass mode. Pass `--allow read-only` to use each agent's read-only or planning mode where available. Pass `--allow yolo` to request full tool access explicitly.
 
+Pass `--allow none` when the agent should only answer the prompt, for example to rewrite or classify text that comes from somewhere you do not control. It is limited to local ephemeral one-shot Claude and Codex runs and fails for every other agent, for `--tmux`, `--docker`, `--modal`, `--session`, `--show-config`, `send`, `--role`/`--run` and `run` commands, for Codex `--profile`, and as a role default in the config file. Besides switching the tools off, it skips whatever could add them back and disables session persistence: Claude (requires Claude Code `>= 2.1.299`) runs with `--tools ""`, `--no-session-persistence`, no MCP servers, no skills or slash commands, no Chrome integration, no auto-memory (`CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` and `autoMemoryEnabled: false`) and no user, project or local settings (so no hooks, plugins or `CLAUDE.md`); its prompt always goes in on stdin, so it cannot be read as a Claude option, and `@path` file mentions in the prompt are not expanded (`CLAUDE_CODE_DISABLE_FILE_MENTIONS=1`). Run with an empty `--work-dir` if local directory/git metadata in Claude's default system prompt must not be visible. Codex runs with `--no-daemon`, `--ephemeral`, in the read-only sandbox without web search, ignores `config.toml`, rules and project `AGENTS.md` files, and disables its shell, plugin, remote-plugin, app, browser, computer-use, memory, image-generation, image-viewing, multi-agent, goal, sleep, skill-search and code-mode-host features. Claude is left with no tools at all. Codex has no switch for two built-ins: `apply_patch` (refused by the read-only sandbox) and its script sandbox (no filesystem, process or network access). Codex also still loads the global `$CODEX_HOME/AGENTS.md` and host/repo skill roots (`~/.agents/skills`, `$CODEX_HOME/skills`, `<cwd>/.agents/skills`, `.codex/skills`); point `CODEX_HOME` and `--work-dir` at clean directories if those instructions must not apply.
+
+Pass `--output-schema <path>` to have the final message follow a JSON Schema file (regular file up to 100 KiB containing a JSON object). Claude receives the schema inline through `--json-schema`, Codex receives the file through `--output-schema`, and the printed final message is the JSON document. It works for local one-shot Claude and Codex runs only: not with other agents, `--tmux`, `--docker`, `--modal`, `--show-config`, `--role`/`--run` or `cron add`. The Python SDK exposes both `allow="none"` and `output_schema=...` on `Headless.run()` and `AsyncHeadless.run()`.
+
+```bash
+headless claude --allow none --output-schema schema.json --model claude-haiku-5-5 --prompt-file task.md
+```
+
 Pass `--reasoning-effort low|medium|high|xhigh` or `--effort low|medium|high|xhigh` to request a normalized reasoning effort for agents with native support. Claude receives `--effort`, Codex receives `model_reasoning_effort`, Cursor combines the model family and effort into Cursor's model variant string, OpenCode receives `--variant` in one-shot mode, and Pi receives `--thinking`. Docker and Modal inherit the same one-shot command. In tmux mode, Claude, Codex, Cursor, and Pi receive their interactive effort flags. Antigravity, Gemini, and OpenCode tmux currently accept the option, leave the command unchanged, and print a warning.
 
 Fast mode is off by default and is controlled per invocation, not through `~/.headless/config.toml`. Pass `--fast` to opt into the provider's native Fast mode for Codex or Claude; other agents reject the flag. Headless explicitly sends Codex `service_tier="default"` or `service_tier="fast"`, and Claude `fastMode: false` or `true`, so an inherited provider config cannot silently enable Fast mode. The same option works for Docker, Modal, tmux, and `cron add` runs.
@@ -137,7 +145,7 @@ headless cron rm inbox-triage --force
 
 Paused jobs do not schedule new executions. `kill` terminates the active execution if present, clears pending work, and disables the job. `rm` refuses to delete a job with an active execution unless `--force` is set.
 
-Cron jobs accept detached-safe one-shot options: `--model`, Codex-only `--profile`, `--fast` (Codex and Claude only), `--reasoning-effort`, `--allow`, `--work-dir`, Docker and Modal options, `--timeout`, `--json`, `--debug`, and `--usage`. Interactive options such as `--tmux`, `--wait`, `--delete`, `--session`, and run-management flags are rejected for scheduled jobs.
+Cron jobs accept detached-safe one-shot options: `--model`, Codex-only `--profile`, `--fast` (Codex and Claude only), `--reasoning-effort`, `--allow` (`none` is limited to local Claude and Codex jobs without `--profile`, `--docker`, or `--modal`), `--work-dir`, Docker and Modal options, `--timeout`, `--json`, `--debug`, and `--usage`. Interactive options such as `--tmux`, `--wait`, `--delete`, `--session`, `--output-schema`, and run-management flags are rejected for scheduled jobs.
 
 If a job's next tick arrives while that job is still running, Headless records one pending execution. Further ticks keep the pending flag true instead of creating an unbounded backlog. When the active execution exits, the daemon immediately starts the single pending execution.
 
@@ -292,7 +300,8 @@ Options:
 - `--profile`: Codex configuration profile for this invocation; persisted by named sessions and coordinated run nodes.
 - `--fast`: opt into Fast mode for Codex or Claude; off by default and not config-driven.
 - `--reasoning-effort`, `--effort`: normalized reasoning effort, one of `low`, `medium`, `high`, or `xhigh`.
-- `--allow`: permission mode, either `read-only` or `yolo`.
+- `--allow`: permission mode, one of `none` (no tools; local ephemeral one-shot Claude and Codex runs), `read-only`, or `yolo`.
+- `--output-schema`: JSON Schema file the final message must follow (local one-shot Claude and Codex runs).
 - `--acp-agent`: with `acp`, resolve an ACP server from the registry by id or name.
 - `--acp-command`: with `acp`, run a custom ACP server command such as `atlas alta agent run`.
 - `--acp-registry`: with `--acp-agent`, use a custom ACP registry URL.

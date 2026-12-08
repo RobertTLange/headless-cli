@@ -24,6 +24,7 @@ def build_run_args(
     fast: bool = False,
     reasoning_effort: str | None = None,
     allow: str | None = None,
+    output_schema: str | PathLike[str] | None = None,
     acp_agent: str | None = None,
     acp_command: str | None = None,
     acp_registry: str | None = None,
@@ -72,6 +73,7 @@ def build_run_args(
         args.append("--fast")
     append_value(args, "--reasoning-effort", reasoning_effort)
     append_value(args, "--allow", allow)
+    append_value(args, "--output-schema", output_schema)
     append_value(args, "--acp-agent", acp_agent)
     append_value(args, "--acp-command", acp_command)
     append_value(args, "--acp-registry", acp_registry)

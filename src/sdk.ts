@@ -1,4 +1,4 @@
-import { extractFinalMessage, extractNativeSessionId } from "./output.js";
+import { extractFinalMessage, extractNativeSessionId, isTerminalAgentError } from "./output.js";
 import type { AgentName } from "./types.js";
 
 export const SDK_PROTOCOL_VERSION = 1;
@@ -165,7 +165,11 @@ export class SdkTraceWriter {
   }
 
   private observeLine(line: string): void {
-    this.finalMessage = extractFinalMessage(this.agent, line) || this.finalMessage;
+    if (isTerminalAgentError(this.agent, line)) {
+      this.finalMessage = "";
+    } else {
+      this.finalMessage = extractFinalMessage(this.agent, line) || this.finalMessage;
+    }
     this.nativeSessionId =
       extractNativeSessionId(this.agent, line) || this.nativeSessionId;
   }

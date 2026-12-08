@@ -18,6 +18,7 @@ import {
   type CronExecutionRecord,
   type CronJobRecord,
 } from "./cron.js";
+import { supportsAllowNone } from "./agents.js";
 import { quoteCommand } from "./shell.js";
 import { renderSdkResult, type SdkFormat } from "./sdk.js";
 import type { AgentName, AllowMode, Env, ReasoningEffort } from "./types.js";
@@ -88,6 +89,17 @@ async function cronAdd(input: CronCommandInput, handlers: CronCommandHandlers): 
   }
   if (input.profile !== undefined && input.agent !== "codex") {
     throw new Error("--profile is supported only by codex");
+  }
+  if (input.allow === "none") {
+    if (!supportsAllowNone(input.agent)) {
+      throw new Error("--allow none is supported only by claude and codex");
+    }
+    if (input.docker || input.modal) {
+      throw new Error("--allow none cannot be used with --docker or --modal");
+    }
+    if (input.profile !== undefined) {
+      throw new Error("--allow none cannot be used with --profile; it skips the Codex user config that defines profiles");
+    }
   }
   if (input.prompt !== undefined && input.promptFile !== undefined) {
     throw new Error("use either --prompt or --prompt-file, not both");

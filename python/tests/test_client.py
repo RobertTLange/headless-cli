@@ -86,6 +86,45 @@ def test_run_builds_structured_one_shot_command(
     assert isinstance(result.sdk, SdkResult)
 
 
+def test_run_and_cron_forward_tool_free_and_output_schema(
+    fake_headless: tuple[Path, Path],
+) -> None:
+    binary, record = fake_headless
+    client = Headless(binary=binary, env={"FAKE_HEADLESS_RECORD": str(record)})
+
+    result = client.run(
+        "claude",
+        prompt="classify",
+        allow="none",
+        output_schema=Path("/tmp/schema.json"),
+    )
+    assert result.final_message == "final answer"
+    command = read_record(record)
+    assert command["stdin"] == "classify"
+    assert command["argv"] == [
+        "claude",
+        "--allow",
+        "none",
+        "--output-schema",
+        "/tmp/schema.json",
+        "--sdk-format",
+        "json",
+    ]
+
+    client.cron.add("codex", every="1h", allow="none", prompt="check")
+    assert read_record(record)["argv"] == [
+        "cron",
+        "add",
+        "codex",
+        "--every",
+        "1h",
+        "--prompt",
+        "check",
+        "--allow",
+        "none",
+    ]
+
+
 def test_run_supports_prompt_file_acp_modal_and_print_command(
     fake_headless: tuple[Path, Path],
 ) -> None:

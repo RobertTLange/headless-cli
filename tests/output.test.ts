@@ -3,6 +3,7 @@ import test from "node:test";
 
 import { extractAgentError, extractFinalMessage, extractUsageSummary, priceUsageSummary } from "../src/output.ts";
 import { extractRunNodeMetrics } from "../src/run-metrics.ts";
+import { SdkTraceWriter } from "../src/sdk.ts";
 import type { AgentName } from "../src/types.ts";
 
 test("extracts final Codex assistant message from JSONL trace", () => {
@@ -66,6 +67,54 @@ test("extracts final Claude assistant message from result JSON trace", () => {
   });
 
   assert.equal(extractFinalMessage("claude", trace), "final claude result answer");
+});
+
+test("prefers Claude's structured output over the result text", () => {
+  const structured = { items: [{ id: "0", text: "ok" }] };
+  for (const result of ["", "Here is the answer.", JSON.stringify(structured)]) {
+    const trace = JSON.stringify({ type: "result", subtype: "success", result, structured_output: structured });
+    assert.equal(extractFinalMessage("claude", trace), JSON.stringify(structured));
+  }
+  const multiTurnTrace = [
+    JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "draft" }] } }),
+    JSON.stringify({ type: "result", subtype: "success", result: "", structured_output: structured }),
+  ].join("\n");
+  assert.equal(extractFinalMessage("claude", multiTurnTrace), JSON.stringify(structured));
+  const primitiveTrace = JSON.stringify({ type: "result", subtype: "success", result: "", structured_output: "ok" });
+  assert.equal(extractFinalMessage("claude", primitiveTrace), '"ok"');
+});
+
+test("fails closed on Claude structured-output error results instead of returning earlier assistant prose", () => {
+  const trace = [
+    JSON.stringify({
+      type: "assistant",
+      message: { role: "assistant", content: [{ type: "text", text: "Sorry, let me try again." }] },
+    }),
+    JSON.stringify({
+      type: "result",
+      subtype: "error_max_structured_output_retries",
+      is_error: true,
+      errors: ["Failed to provide valid structured output after 5 attempts"],
+    }),
+  ].join("\n");
+
+  assert.equal(extractFinalMessage("claude", trace), "");
+  assert.equal(
+    extractAgentError("claude", trace),
+    "claude error: Failed to provide valid structured output after 5 attempts",
+  );
+  const subtypeOnly = JSON.stringify({
+    type: "result",
+    subtype: "error_max_structured_output_retries",
+    is_error: true,
+  });
+  assert.equal(extractFinalMessage("claude", subtypeOnly), "");
+  assert.equal(extractAgentError("claude", subtypeOnly), "claude error: error_max_structured_output_retries");
+
+  const writer = new SdkTraceWriter("claude");
+  writer.write(`${trace}\n`);
+  writer.flush();
+  assert.equal(writer.finalMessage, "");
 });
 
 test("extracts final Cursor assistant message from stream JSON trace", () => {

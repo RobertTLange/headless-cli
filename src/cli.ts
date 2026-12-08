@@ -16,12 +16,13 @@ import {
 import { spawn, spawnSync } from "node:child_process";
 import { runAcpClient, runAcpStdioAgent } from "./acp.js";
 import { randomUUID } from "node:crypto";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { constants as osConstants, tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { PiCompletionObserver } from "./pi-completion.js";
 
 import {
+  assertClaudeToolFreeVersion,
   buildAgentCommand,
   buildInteractiveOpencodeRun,
   buildInteractiveAgentCommand,
@@ -35,6 +36,10 @@ import {
   getAgentHarness,
   isAgentName,
   listAgents,
+  OutputSchemaError,
+  readOutputSchema,
+  supportsAllowNone,
+  supportsOutputSchema,
   waitTierForAgent,
 } from "./agents.js";
 import { prepareAntigravityUsageCapture, type AntigravityUsageCapture } from "./antigravity-usage.js";
@@ -190,6 +195,7 @@ interface ParsedArgs {
   fast?: boolean;
   reasoningEffort?: ReasoningEffort;
   allow?: AllowMode;
+  outputSchema?: string;
   acpAgent?: string;
   acpCommand?: string;
   acpRegistryFile?: string;
@@ -298,7 +304,8 @@ function usage(): string {
     "  --no-fast             Disable ambient Fast mode for Codex or Claude.",
     "  --reasoning-effort, --effort <level> Reasoning effort: low, medium, high, or xhigh.",
     "  --billing <auto|subscription|api> Subscription first (default); Claude API uses Bedrock.",
-    "  --allow <mode>        Permission mode: read-only or yolo.",
+    "  --allow <mode>        Permission mode: none (no tools; claude and codex one-shot runs), read-only, or yolo.",
+    "  --output-schema <path> JSON Schema file for the final message (claude and codex one-shot runs).",
     "  --acp-agent <id>      With acp, resolve an ACP server from the registry by id or name.",
     "  --acp-command <cmd>   With acp, run a custom ACP server command, e.g. 'atlas alta agent run'.",
     "  --acp-registry <url>  With --acp-agent, use a custom ACP registry URL.",
@@ -489,6 +496,9 @@ function parseArgs(argv: string[]): ParsedArgs {
         break;
       case "--allow":
         parsed.allow = parseAllowMode(takeValue(args, arg));
+        break;
+      case "--output-schema":
+        parsed.outputSchema = takeValue(args, arg);
         break;
       case "--acp-agent":
         parsed.acpAgent = takeValue(args, arg);
@@ -720,7 +730,7 @@ function takeValue(args: string[], flag: string | undefined): string {
 }
 
 function parseAllowMode(value: string): AllowMode {
-  if (value === "read-only" || value === "yolo") {
+  if (value === "none" || value === "read-only" || value === "yolo") {
     return value;
   }
   throw new CliError(`unsupported allow mode: ${value}`);
@@ -790,6 +800,7 @@ function requestsSdkOutput(argv: string[]): boolean {
     "--reasoning-effort",
     "--effort",
     "--allow",
+    "--output-schema",
     "--acp-agent",
     "--acp-command",
     "--acp-registry",
@@ -1513,6 +1524,8 @@ function applySessionPlan(commandOptions: {
   model?: string;
   profile?: string;
   allow?: AllowMode;
+  outputSchemaFile?: string;
+  outputSchemaJson?: string;
   fast?: boolean;
   reasoningEffort?: ReasoningEffort;
   timeoutSeconds?: number;
@@ -2058,8 +2071,10 @@ async function executeCommand(
           terminateChild(124);
         }, options.timeoutSeconds * 1000);
       }
-      if (command.stdinText !== undefined) {
-        child.stdin?.end(command.stdinText);
+      if (command.stdinText !== undefined && child.stdin) {
+        // An early-exiting child can close stdin before a large prompt drains; swallow EPIPE so exit reporting runs cleanly.
+        child.stdin.on("error", () => undefined);
+        child.stdin.end(command.stdinText);
       }
       child.stdout?.setEncoding("utf8");
       child.stdout?.on("data", (chunk: string) => {
@@ -3169,6 +3184,9 @@ function effectiveCoordination(parsed: ParsedArgs, configuredCoordination: Coord
 }
 
 function validateCronCliOptions(parsed: ParsedArgs): void {
+  if (parsed.outputSchema !== undefined) {
+    throw new CliError(outputSchemaScopeMessage);
+  }
   if (parsed.tmux) {
     throw new CliError("--tmux cannot be scheduled");
   }
@@ -3235,7 +3253,69 @@ function validateCronCliOptions(parsed: ParsedArgs): void {
   }
 }
 
+const outputSchemaScopeMessage = "--output-schema can only be used with one-shot claude or codex runs";
+
+// `--allow none` is a plain question-and-answer call: nothing to coordinate, attach to, persist, or run in a stale container image.
+function validateAllowNone(parsed: ParsedArgs, allow: AllowMode | undefined, profile: string | undefined): void {
+  if (allow !== "none") {
+    return;
+  }
+  const agent = parsed.agent;
+  if (agent && !supportsAllowNone(agent)) {
+    throw new CliError("--allow none is supported only by claude and codex");
+  }
+  if (parsed.tmux) {
+    throw new CliError("--allow none cannot be used with --tmux");
+  }
+  if (parsed.docker || parsed.modal) {
+    throw new CliError("--allow none cannot be used with --docker or --modal");
+  }
+  if (parsed.sessionAlias !== undefined) {
+    throw new CliError("--allow none cannot be used with --session");
+  }
+  if (parsed.role !== undefined || parsed.runId !== undefined) {
+    throw new CliError("--allow none cannot be used with --role or --run; run nodes need tools to report status");
+  }
+  if (profile !== undefined) {
+    throw new CliError("--allow none cannot be used with --profile; it skips the Codex user config that defines profiles");
+  }
+}
+
+// The schema file lives on this machine, so it is limited to local one-shot runs of agents with native support.
+function resolveOutputSchema(parsed: ParsedArgs): { file: string; json: string } | undefined {
+  if (parsed.outputSchema === undefined) {
+    return undefined;
+  }
+  const agent = parsed.agent;
+  if (!agent || !supportsOutputSchema(agent) || parsed.tmux || parsed.role !== undefined || parsed.runId !== undefined) {
+    throw new CliError(outputSchemaScopeMessage);
+  }
+  if (parsed.docker || parsed.modal) {
+    throw new CliError("--output-schema cannot be used with --docker or --modal");
+  }
+  const file = resolve(parsed.outputSchema);
+  try {
+    const json = readOutputSchema(file);
+    return { file, json };
+  } catch (error) {
+    if (error instanceof OutputSchemaError) {
+      throw new CliError(error.message, error.safeMessage);
+    }
+    throw toCliError(error);
+  }
+}
+
 function validateCronAddCliOptions(parsed: ParsedArgs): void {
+  // Each scheduled run is validated again, but a job that can never run should not be recorded.
+  if (parsed.allow === "none" && parsed.agent && !supportsAllowNone(parsed.agent)) {
+    throw new CliError("--allow none is supported only by claude and codex");
+  }
+  if (parsed.allow === "none" && (parsed.docker || parsed.modal)) {
+    throw new CliError("--allow none cannot be used with --docker or --modal");
+  }
+  if (parsed.allow === "none" && parsed.profile !== undefined) {
+    throw new CliError("--allow none cannot be used with --profile; it skips the Codex user config that defines profiles");
+  }
   if (!parsed.docker && hasDockerOptions(parsed)) {
     throw new CliError("--docker-image, --docker-arg, and --docker-env require --docker");
   }
@@ -3577,6 +3657,19 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
       (parsed.attach || parsed.rename || parsed.send || parsed.check || parsed.list || parsed.showConfig || parsed.dockerCommand || parsed.runCommand)
     ) {
       throw new CliError("--profile can only be used with codex agent runs or cron add");
+    }
+    if (
+      parsed.outputSchema !== undefined &&
+      (parsed.attach || parsed.rename || parsed.send || parsed.check || parsed.list || parsed.showConfig || parsed.dockerCommand || parsed.runCommand)
+    ) {
+      throw new CliError(outputSchemaScopeMessage);
+    }
+    // These commands never apply --allow; dropping `none` silently would hand the prompt to an agent with tools.
+    if (
+      parsed.allow === "none" &&
+      (parsed.attach || parsed.rename || parsed.send || parsed.check || parsed.list || parsed.showConfig || parsed.dockerCommand || parsed.runCommand)
+    ) {
+      throw new CliError("--allow none can only be used with one-shot claude or codex runs");
     }
     if (parsed.runCommand) {
       if (parsed.sdkFormat && parsed.runCommand !== "list" && parsed.runCommand !== "view") {
@@ -4125,6 +4218,8 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
     if (parsed.runId && parsed.role === "orchestrator" && allow === "read-only") {
       throw new CliError("--role orchestrator with --run cannot use --allow read-only; it must be able to launch child nodes and update run state");
     }
+    validateAllowNone(parsed, allow, profile);
+    const outputSchema = resolveOutputSchema(parsed);
     const team = parsed.teamSpecs.length > 0 ? expandTeamSpecs(parsed.agent, parsed.teamSpecs) : [];
     if (!parsed.printCommand && parsed.runId && parsed.role && nodeId) {
       for (const teamNode of team) {
@@ -4478,7 +4573,10 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
       prompt: composedPrompt,
       promptFile: parsed.role || parsed.runId ? undefined : prompt.promptFile,
       workDir: cwd ?? process.cwd(), model: configuredDefaults.model, profile: effectiveProfile,
-      allow, fast, reasoningEffort: configuredDefaults.reasoningEffort,
+      allow,
+      outputSchemaFile: outputSchema?.file,
+      outputSchemaJson: outputSchema?.json,
+      fast, reasoningEffort: configuredDefaults.reasoningEffort,
       timeoutSeconds: parsed.modal ? modalTimeoutSeconds : commandTimeoutSeconds,
     }, commandSessionPlan);
     const buildAttemptCommand = (attemptEnv: Env, options: BuildOptions): BuiltCommand => {
@@ -4522,6 +4620,14 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
         : command;
       stdout(parsed.json ? renderPrintCommandJson(parsed.agent, configuredDefaults, env, printableCommand, effectiveProfile) : `${quoteCommand(printableCommand)}\n`);
       return 0;
+    }
+
+    if (parsed.agent === "claude" && allow === "none") {
+      try {
+        assertClaudeToolFreeVersion(initialBilling.env);
+      } catch (error) {
+        throw new CliError(errorMessage(error));
+      }
     }
 
     const sdkTraceWriter =

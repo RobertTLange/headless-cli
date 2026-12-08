@@ -9,7 +9,8 @@ import type {
   ReasoningEffort,
   WaitTier,
 } from "./types.js";
-import { accessSync, constants } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { accessSync, closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { commandFromCustom, resolveAcpCommand } from "./acp.js";
 import { BUILTIN_AGENT_DEFAULTS } from "./config.js";
@@ -23,6 +24,63 @@ export const DEFAULT_GEMINI_MODEL = BUILTIN_AGENT_DEFAULTS.gemini.model ?? "gemi
 export const DEFAULT_OPENCODE_MODEL = BUILTIN_AGENT_DEFAULTS.opencode.model ?? "openai/gpt-5.4";
 export const DEFAULT_PI_MODEL = BUILTIN_AGENT_DEFAULTS.pi.model ?? "openai-codex/gpt-5.5";
 const claudeReadOnlyTools = "Read,Grep,Glob,LS,WebFetch,WebSearch";
+// `--allow none`: the agent only answers the prompt. Besides switching the built-in tools off, each harness also
+// skips whatever could add tools back (user/project settings, MCP servers, hooks, skills, plugins).
+// Claude is left with no tools. Codex has no switch for two built-ins: apply_patch (refused by the read-only
+// sandbox) and its script sandbox (no filesystem, process or network access).
+const toolFreeAgents: AgentName[] = ["claude", "codex"];
+const outputSchemaAgents: AgentName[] = ["claude", "codex"];
+const claudeNoToolsArgs = [
+  "--tools",
+  "",
+  "--strict-mcp-config",
+  "--disable-slash-commands",
+  "--setting-sources",
+  "",
+  "--no-chrome",
+  "--no-session-persistence",
+];
+// Claude expands `@path` in the prompt into the file's contents whatever the tool list says,
+// and loads auto-memory independently of `--setting-sources ""`.
+const claudeNoToolsEnv: Env = {
+  CLAUDE_CODE_DISABLE_FILE_MENTIONS: "1",
+  CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
+};
+const minClaudeToolFreeVersion = [2, 1, 299] as const;
+export const MIN_CLAUDE_TOOL_FREE_VERSION = minClaudeToolFreeVersion.join(".");
+const codexNoToolsFeatures = [
+  "hooks",
+  "shell_tool",
+  "unified_exec",
+  "plugins",
+  "apps",
+  "browser_use",
+  "browser_use_external",
+  "browser_use_full_cdp_access",
+  "computer_use",
+  "in_app_browser",
+  "in_app_local_automation",
+  "memories",
+  "image_generation",
+  "multi_agent",
+  "goals",
+  "view_image",
+  "sleep_tool",
+  "skill_search",
+  "skill_mcp_dependency_install",
+  "remote_plugin",
+  "code_mode_host",
+];
+const codexNoToolsArgs = [
+  "--ephemeral",
+  "--ignore-user-config",
+  "--ignore-rules",
+  "-c",
+  'web_search="disabled"',
+  "-c",
+  "project_doc_max_bytes=0",
+  ...codexNoToolsFeatures.flatMap((feature) => ["--disable", feature]),
+];
 const opencodeReadOnlyConfig = JSON.stringify({
   permission: {
     read: "allow",
@@ -61,9 +119,12 @@ function withClaudeEffort(args: string[], effort: ReasoningEffort | undefined): 
   return effort ? [...args, "--effort", effort] : args;
 }
 
-function withClaudeFastMode(args: string[], fast: boolean | undefined): string[] {
-  if (fast === undefined) return args;
-  return [...args, "--settings", JSON.stringify({ fastMode: fast })];
+function withClaudeSettings(args: string[], fast: boolean | undefined, allow: AllowMode | undefined): string[] {
+  const settings: Record<string, boolean> = {};
+  if (fast !== undefined) settings.fastMode = fast;
+  if (allow === "none") settings.autoMemoryEnabled = false;
+  if (Object.keys(settings).length === 0) return args;
+  return [...args, "--settings", JSON.stringify(settings)];
 }
 
 function withCodexServiceTier(args: string[], fast: boolean | undefined): string[] {
@@ -72,6 +133,9 @@ function withCodexServiceTier(args: string[], fast: boolean | undefined): string
 }
 
 function withClaudeAllow(args: string[], allow: AllowMode | undefined): string[] {
+  if (allow === "none") {
+    return [...args, ...claudeNoToolsArgs];
+  }
   if (allow === "read-only") {
     return [...args, "--allowedTools", claudeReadOnlyTools];
   }
@@ -273,12 +337,97 @@ function claudeEnv(env: Env): Env | undefined {
   return env.ANTHROPIC_API_KEY !== undefined && claudeOauthExists(env) ? { ANTHROPIC_API_KEY: undefined } : undefined;
 }
 
-function buildClaudeCommand(args: string[], env: Env, extra?: Pick<BuiltCommand, "stdinFile">): BuiltCommand {
-  return { ...commandWithOptionalEnv(claudeCommand(env), args, claudeEnv(env)), ...extra };
+export const MAX_OUTPUT_SCHEMA_BYTES = 100 * 1024;
+
+export class OutputSchemaError extends Error {
+  constructor(
+    readonly safeMessage: string,
+    path: string,
+  ) {
+    super(`${safeMessage}: ${path}`);
+    this.name = "OutputSchemaError";
+  }
+}
+
+// Claude takes the schema inline; Codex takes the file path.
+function withClaudeOutputSchema(
+  args: string[],
+  options: Pick<BuildOptions, "outputSchemaFile" | "outputSchemaJson">,
+): string[] {
+  const schemaJson =
+    options.outputSchemaJson ?? (options.outputSchemaFile ? readOutputSchema(options.outputSchemaFile) : undefined);
+  return schemaJson !== undefined ? [...args, "--json-schema", schemaJson] : args;
+}
+
+function readBoundedRegularFile(path: string, maxBytes: number): string {
+  const openFlags = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0);
+  let fd: number;
+  try {
+    fd = openSync(path, openFlags);
+  } catch {
+    throw new OutputSchemaError("--output-schema file cannot be read", path);
+  }
+  try {
+    const stats = fstatSync(fd);
+    if (!stats.isFile()) {
+      throw new OutputSchemaError("--output-schema file must be a regular file", path);
+    }
+    if (stats.size > maxBytes) {
+      throw new OutputSchemaError(`--output-schema file exceeds ${maxBytes}-byte limit`, path);
+    }
+    const chunks: Buffer[] = [];
+    const scratch = Buffer.allocUnsafe(Math.min(16 * 1024, maxBytes + 1));
+    let total = 0;
+    while (true) {
+      let bytesRead: number;
+      try {
+        bytesRead = readSync(fd, scratch, 0, Math.min(scratch.length, maxBytes + 1 - total), null);
+      } catch {
+        throw new OutputSchemaError("--output-schema file cannot be read", path);
+      }
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > maxBytes) {
+        throw new OutputSchemaError(`--output-schema file exceeds ${maxBytes}-byte limit`, path);
+      }
+      chunks.push(Buffer.from(scratch.subarray(0, bytesRead)));
+    }
+    return Buffer.concat(chunks, total).toString("utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function readOutputSchema(path: string): string {
+  const text = readBoundedRegularFile(path, MAX_OUTPUT_SCHEMA_BYTES);
+  let schema: unknown;
+  try {
+    schema = JSON.parse(text);
+  } catch {
+    throw new OutputSchemaError("--output-schema file is not valid JSON", path);
+  }
+  if (typeof schema !== "object" || schema === null || Array.isArray(schema)) {
+    throw new OutputSchemaError("--output-schema file must hold a JSON object", path);
+  }
+  const serialized = JSON.stringify(schema);
+  if (Buffer.byteLength(serialized, "utf8") > MAX_OUTPUT_SCHEMA_BYTES) {
+    throw new OutputSchemaError(`--output-schema file exceeds ${MAX_OUTPUT_SCHEMA_BYTES}-byte limit`, path);
+  }
+  return serialized;
+}
+
+function buildClaudeCommand(
+  args: string[],
+  env: Env,
+  allow: AllowMode | undefined,
+  extra?: Pick<BuiltCommand, "stdinFile" | "stdinText">,
+): BuiltCommand {
+  const commandEnv = allow === "none" ? { ...claudeEnv(env), ...claudeNoToolsEnv } : claudeEnv(env);
+  return { ...commandWithOptionalEnv(claudeCommand(env), args, commandEnv), ...extra };
 }
 
 function buildClaude(options: BuildOptions, env: Env): BuiltCommand {
-  const args = withClaudeFastMode(withClaudeModel([], options.model ?? defaultClaudeModel), options.fast);
+  const args = withClaudeSettings(withClaudeModel([], options.model ?? defaultClaudeModel), options.fast, options.allow);
   args.push("-p");
   if (options.sessionMode === "resume" && options.sessionId) {
     args.push("--resume", options.sessionId);
@@ -290,13 +439,17 @@ function buildClaude(options: BuildOptions, env: Env): BuiltCommand {
     args.push("--output-format", "stream-json", "--verbose");
     args.push(...withClaudeEffort([], options.reasoningEffort));
     args.push(...withClaudeAllow([], options.allow));
-    return buildClaudeCommand(args, env, { stdinFile: options.promptFile });
+    args.push(...withClaudeOutputSchema([], options));
+    return buildClaudeCommand(args, env, options.allow, { stdinFile: options.promptFile });
   }
 
-  args.push(options.prompt, "--output-format", "stream-json", "--verbose");
+  // Tool-free prompts are text the caller does not control: on stdin they cannot be read as a Claude option.
+  const promptOnStdin = options.allow === "none";
+  args.push(...(promptOnStdin ? [] : [options.prompt]), "--output-format", "stream-json", "--verbose");
   args.push(...withClaudeEffort([], options.reasoningEffort));
   args.push(...withClaudeAllow([], options.allow));
-  return buildClaudeCommand(args, env);
+  args.push(...withClaudeOutputSchema([], options));
+  return buildClaudeCommand(args, env, options.allow, promptOnStdin ? { stdinText: options.prompt } : undefined);
 }
 
 function codexModel(options: BuildOptions, env: Env): string | undefined {
@@ -306,9 +459,11 @@ function codexModel(options: BuildOptions, env: Env): string | undefined {
 function buildCodex(options: BuildOptions, env: Env): BuiltCommand {
   const model = codexModel(options, env);
   const args = [
-    ...(options.allow === "read-only"
-      ? ["--sandbox", "read-only", "--ask-for-approval", "never", "--search"]
-      : ["--dangerously-bypass-approvals-and-sandbox"]),
+    ...(options.allow === "none"
+      ? ["--no-daemon", "--sandbox", "read-only", "--ask-for-approval", "never"]
+      : options.allow === "read-only"
+        ? ["--sandbox", "read-only", "--ask-for-approval", "never", "--search"]
+        : ["--dangerously-bypass-approvals-and-sandbox"]),
     ...(options.profile ? ["--profile", options.profile] : []),
     "exec",
     ...(options.sessionMode === "resume" && options.sessionId ? ["resume"] : []),
@@ -317,6 +472,8 @@ function buildCodex(options: BuildOptions, env: Env): BuiltCommand {
     ...(options.reasoningEffort ? ["-c", `model_reasoning_effort="${options.reasoningEffort}"`] : []),
     "--json",
     "--skip-git-repo-check",
+    ...(options.allow === "none" ? codexNoToolsArgs : []),
+    ...(options.outputSchemaFile ? ["--output-schema", options.outputSchemaFile] : []),
   ];
   if (options.sessionMode === "resume" && options.sessionId) {
     args.push(options.sessionId);
@@ -564,14 +721,14 @@ const harnesses: Record<AgentName, AgentHarness> = {
     seedPaths: [".claude.json", ".claude/settings.json", ".claude/.credentials.json", ".claude/auth.json"],
     buildCommand: buildClaude,
     buildInteractiveCommand: (options, env) => {
-      const args = withClaudeFastMode(withClaudeModel([], options.model ?? defaultClaudeModel), options.fast);
+      const args = withClaudeSettings(withClaudeModel([], options.model ?? defaultClaudeModel), options.fast, options.allow);
       if (options.sessionMode === "new" && options.sessionId) {
         args.push("--session-id", options.sessionId);
       }
       args.push(...withClaudeEffort([], options.reasoningEffort));
       args.push(...withClaudeAllow([], options.allow));
       args.push(options.prompt);
-      return buildClaudeCommand(args, env);
+      return buildClaudeCommand(args, env, options.allow);
     },
   },
   codex: {
@@ -658,8 +815,78 @@ export function getAgentConfig(name: AgentName): AgentConfig {
   };
 }
 
+export function supportsAllowNone(name: AgentName): boolean {
+  return toolFreeAgents.includes(name);
+}
+
+export function supportsOutputSchema(name: AgentName): boolean {
+  return outputSchemaAgents.includes(name);
+}
+
+export function parseClaudeVersion(output: string): [number, number, number] | undefined {
+  const match = output.match(/(\d+)\.(\d+)\.(\d+)/);
+  if (!match) return undefined;
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+function compareSemver(a: readonly [number, number, number], b: readonly [number, number, number]): number {
+  for (let i = 0; i < 3; i += 1) {
+    if (a[i] !== b[i]) return a[i] - b[i];
+  }
+  return 0;
+}
+
+export function assertClaudeToolFreeVersion(env: Env = process.env): void {
+  let output: string;
+  try {
+    output = execFileSync(claudeCommand(env), ["--version"], {
+      env: env as NodeJS.ProcessEnv,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: 5_000,
+    });
+  } catch {
+    throw new Error(
+      `--allow none requires Claude Code >= ${MIN_CLAUDE_TOOL_FREE_VERSION} (could not determine claude version)`,
+    );
+  }
+  const version = parseClaudeVersion(output);
+  if (!version) {
+    throw new Error(
+      `--allow none requires Claude Code >= ${MIN_CLAUDE_TOOL_FREE_VERSION} (could not determine claude version)`,
+    );
+  }
+  if (compareSemver(version, minClaudeToolFreeVersion) < 0) {
+    throw new Error(
+      `--allow none requires Claude Code >= ${MIN_CLAUDE_TOOL_FREE_VERSION} (found ${version.join(".")}); older versions still expand @path file mentions`,
+    );
+  }
+}
+
+function validateToolFreeOptions(name: AgentName, options: BuildOptions): void {
+  if (options.allow === "none" && !supportsAllowNone(name)) {
+    throw new Error(`--allow none is supported only by ${toolFreeAgents.join(" and ")}`);
+  }
+  if (options.allow === "none" && options.profile !== undefined) {
+    throw new Error("--allow none cannot be used with --profile; it skips the Codex user config that defines profiles");
+  }
+  if (
+    options.allow === "none" &&
+    (options.sessionMode !== undefined || options.sessionAlias !== undefined || options.sessionId !== undefined)
+  ) {
+    throw new Error("--allow none cannot be used with --session");
+  }
+  if ((options.outputSchemaFile !== undefined || options.outputSchemaJson !== undefined) && !supportsOutputSchema(name)) {
+    throw new Error(`--output-schema is supported only by ${outputSchemaAgents.join(" and ")}`);
+  }
+  if (name === "codex" && options.outputSchemaFile !== undefined && options.outputSchemaJson === undefined) {
+    readOutputSchema(options.outputSchemaFile);
+  }
+}
+
 export function buildAgentCommand(name: AgentName, options: BuildOptions, env: Env = process.env): BuiltCommand {
   validateProfileAgent(name, options.profile);
+  validateToolFreeOptions(name, options);
   return getAgentHarness(name).buildCommand(options, env);
 }
 
@@ -669,6 +896,12 @@ export function buildInteractiveAgentCommand(
   env: Env = process.env,
 ): BuiltCommand {
   validateProfileAgent(name, options.profile);
+  if (options.allow === "none") {
+    throw new Error("--allow none cannot be used with --tmux");
+  }
+  if (options.outputSchemaFile !== undefined || options.outputSchemaJson !== undefined) {
+    throw new Error("--output-schema cannot be used with --tmux");
+  }
   return getAgentHarness(name).buildInteractiveCommand(options, env);
 }
 

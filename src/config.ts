@@ -245,6 +245,9 @@ function parseConfigAllow(value: string, lineNumber: number): AllowMode {
   if (value === "read-only" || value === "yolo") {
     return value;
   }
+  if (value === "none") {
+    throw new Error(`headless config allow at line ${lineNumber} cannot be none: roles need tools; pass --allow none per run`);
+  }
   throw new Error(`unsupported headless config allow at line ${lineNumber}: ${value}`);
 }
 
