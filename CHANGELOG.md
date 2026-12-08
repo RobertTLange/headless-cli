@@ -2,10 +2,21 @@
 
 ## TBD
 
-- Added automatic bounded retries for native Codex model-capacity failures in local, Docker, and Modal runs, preserving sessions, billing policy, cancellation, deadlines, and per-attempt usage. Set `HEADLESS_CAPACITY_RETRIES=0` to disable.
+## 0.7.0 - 2026-12-09
+
+- Added a subscription-first billing policy for noninteractive Claude and Codex runs with `--billing auto|subscription|api`, `HEADLESS_BILLING`, and `billing` under `[agents.claude]`/`[agents.codex]`. The default `auto` uses an available subscription and switches once to paid authentication (OpenAI API for Codex, Amazon Bedrock for Claude) after a native subscription limit; `subscription` never switches and rejects Claude settings that select a paid backend or an `apiKeyHelper`. The fallback resumes the native session with its workspace, permissions, and deadline in local, Docker, and Modal runs, and exits with status 78 when it cannot resume safely or has no backup credentials (#31).
+- Added per-attempt billing to `--usage` as `billing.attempts`, with each attempt's route, transition reason, and usage and cost provenance, including Bedrock usage and pricing (#31).
+- Added `--allow none` for local ephemeral one-shot Claude (`>= 2.1.299`) and Codex runs: the agent only answers the prompt, with tools off, session persistence off, auto-memory off, and user config, MCP servers, hooks, skills and plugins skipped. Claude prompts go in on stdin with `@path` file mentions off, so prompt text cannot become an option or pull in files. Other agents, `--tmux`, `--docker`, `--modal`, `--session`, `--show-config`, `send`, `--role`/`--run`, `run` commands and Codex `--profile` are rejected instead of running with tools. The Python SDK `AllowMode` accepts `"none"` (#35).
+- Added `--output-schema <path>` for local one-shot Claude and Codex runs (and Python SDK `output_schema`), so the final message is JSON that follows the given JSON Schema file of up to 100 KiB (for Claude, its validated structured output, failing closed on structured-output retry errors) (#35).
+- Added automatic bounded retries for native Codex model-capacity failures in local, Docker, and Modal runs, preserving sessions, billing policy, cancellation, deadlines, and per-attempt usage. Set `HEADLESS_CAPACITY_RETRIES=0` to disable (#33, #34).
+- Added `--no-fast` to turn off a Fast mode that the Codex or Claude configuration enables.
+- Changed the Fast-mode default for Codex and Claude: without `--fast` or `--no-fast`, Headless now leaves the backend's own or profile setting alone instead of forcing standard mode. Stored run nodes that recorded the old implicit standard mode are treated the same way.
+- Changed pricing lookups to a five-second, 8 MiB models.dev fetch that is cached for 24 hours and falls back to stale pricing during an outage. Set `HEADLESS_MODELS_DEV_CACHE` to move or disable the cache.
 - Fixed run coordination to recover stale run and node locks after owner crashes, retain async ownership for the full detached process tree, and handle Windows process probing and state replacement safely (#28).
-- Added `--allow none` for local ephemeral one-shot Claude (`>= 2.1.299`) and Codex runs: the agent only answers the prompt, with tools off, session persistence off, auto-memory off, and user config, MCP servers, hooks, skills and plugins skipped. Claude prompts go in on stdin with `@path` file mentions off, so prompt text cannot become an option or pull in files. Other agents, `--tmux`, `--docker`, `--modal`, `--session`, `--show-config`, `send`, `--role`/`--run`, `run` commands and Codex `--profile` are rejected instead of running with tools.
-- Added `--output-schema <path>` for local one-shot Claude and Codex runs (and Python SDK `output_schema`), so the final message is JSON that follows the given JSON Schema (for Claude, its validated structured output, failing closed on structured-output retry errors).
+- Fixed Pi runs to accept successful empty completions, keep the final answer after threshold compaction, and return a small final answer when the terminal history exceeds the capture limit (#32).
+- Fixed usage accounting to sum OpenCode usage across completed steps (#30) and Pi usage and native cost across assistant turns.
+- Fixed Cursor API keys being passed in child process arguments, where other local processes could read them.
+- Fixed `--tmux --delete` to kill the session after a claim timeout, a partial launch, a stuck tmux server, or `SIGTERM`.
 
 ## 0.6.1 - 2026-08-12
 
