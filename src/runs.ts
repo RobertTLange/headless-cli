@@ -3,17 +3,24 @@ import {
   chmodSync,
   closeSync,
   existsSync,
+  fchmodSync,
   mkdirSync,
   openSync,
   readFileSync,
   readdirSync,
-  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { basename, dirname, join } from "node:path";
 
 import type { CoordinationMode, Role, RunStatus } from "./roles.js";
+import {
+  acquireNodeStoreLock,
+  acquireRunStoreLock,
+  replaceRunStateFile,
+  type NodeStoreLockOwner,
+} from "./run-storage.js";
 import type { AgentName, AllowMode, Env, ReasoningEffort } from "./types.js";
 
 const privateDirMode = 0o700;
@@ -94,7 +101,7 @@ export interface RunEvent {
 }
 
 export interface RunRecord {
-  version: 1;
+  version: 2;
   runId: string;
   createdAt: string;
   updatedAt: string;
@@ -182,16 +189,23 @@ export function readRun(env: Env, runId: string): RunRecord | undefined {
     return undefined;
   }
   try {
-    const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<RunRecord>;
-    if (parsed.version !== 1 || parsed.runId !== runId || !parsed.nodes || !parsed.events) {
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<Omit<RunRecord, "version">> & { version?: number };
+    if ((parsed.version !== 1 && parsed.version !== 2) || parsed.runId !== runId || !parsed.nodes || !parsed.events) {
       return undefined;
     }
+    const nodes = parsed.version === 1
+      ? Object.fromEntries(Object.entries(parsed.nodes).map(([nodeId, node]) => {
+          const migrated = { ...node };
+          if (migrated.fast === false) delete migrated.fast;
+          return [nodeId, migrated];
+        }))
+      : parsed.nodes;
     return {
-      version: 1,
+      version: 2,
       runId,
       createdAt: parsed.createdAt ?? new Date().toISOString(),
       updatedAt: parsed.updatedAt ?? new Date().toISOString(),
-      nodes: parsed.nodes,
+      nodes,
       events: parsed.events,
     };
   } catch {
@@ -235,7 +249,7 @@ export function registerNode(env: Env, input: RegisterNodeInput): RunNode {
       allow: input.allow ?? existing?.allow,
       model: input.model ?? existing?.model,
       profile: input.agent === existing?.agent ? (input.profile ?? existing.profile) : input.profile,
-      fast: input.fast ?? existing?.fast ?? false,
+      fast: input.agent === existing?.agent ? (input.fast ?? existing.fast) : input.fast,
       reasoningEffort: input.reasoningEffort ?? existing?.reasoningEffort,
       workDir: input.workDir ?? existing?.workDir,
       sessionAlias: input.sessionAlias ?? existing?.sessionAlias,
@@ -277,7 +291,7 @@ export function updateNodeStatus(
     const now = new Date().toISOString();
     node.status = status;
     node.updatedAt = now;
-    if (message) {
+    if (message !== undefined) {
       node.lastMessage = message;
     }
     if (metrics && Object.keys(metrics).length > 0) {
@@ -308,7 +322,7 @@ export function completeIdleRunNodes(env: Env, runId: string, orchestratorNodeId
       }
       node.status = "done";
       node.updatedAt = now;
-      if (node.nodeId === orchestratorNodeId && orchestratorMessage) {
+      if (node.nodeId === orchestratorNodeId && orchestratorMessage !== undefined) {
         node.lastMessage = orchestratorMessage;
       }
       addEvent(run, {
@@ -354,21 +368,10 @@ export function recordMessage(
   });
 }
 
-export function acquireNodeLock(env: Env, runId: string, nodeId: string): () => void {
+export function acquireNodeLock(env: Env, runId: string, nodeId: string, owner?: NodeStoreLockOwner): () => void {
   const lockPath = nodeLockPath(env, runId, nodeId);
   ensurePrivateDir(dirname(lockPath));
-  let fd: number;
-  try {
-    fd = openSync(lockPath, "wx", privateFileMode);
-    chmodSync(lockPath, privateFileMode);
-  } catch {
-    throw new Error(`node is locked: ${nodeId}`);
-  }
-  writeFileSync(fd, `${process.pid}\n`);
-  return () => {
-    closeSync(fd);
-    rmSync(lockPath, { force: true });
-  };
+  return acquireNodeStoreLock(lockPath, nodeId, owner);
 }
 
 export function writeRun(env: Env, run: RunRecord): void {
@@ -379,10 +382,19 @@ export function writeRun(env: Env, run: RunRecord): void {
   }
   run.updatedAt = new Date().toISOString();
   const path = join(dir, "run.json");
-  const tmpPath = `${path}.tmp-${process.pid}`;
-  writeFileSync(tmpPath, `${JSON.stringify(run, null, 2)}\n`, { mode: privateFileMode });
-  chmodSync(tmpPath, privateFileMode);
-  renameSync(tmpPath, path);
+  const tmpPath = `${path}.tmp-${randomUUID()}`;
+  let descriptor: number | undefined;
+  try {
+    descriptor = openSync(tmpPath, "wx", privateFileMode);
+    writeFileSync(descriptor, `${JSON.stringify(run, null, 2)}\n`);
+    fchmodSync(descriptor, privateFileMode);
+    closeSync(descriptor);
+    descriptor = undefined;
+    replaceRunStateFile(tmpPath, path);
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor);
+    rmSync(tmpPath, { force: true });
+  }
   chmodSync(path, privateFileMode);
   const eventsPath = join(dir, "events.jsonl");
   const event = run.events.at(-1);
@@ -404,29 +416,7 @@ function acquireRunLock(env: Env, runId: string): () => void {
   const dir = runDirectory(env, runId);
   ensurePrivateDir(dir);
   const lockPath = join(dir, "run.lock");
-  const deadline = Date.now() + 30000;
-  let fd: number;
-  while (true) {
-    try {
-      fd = openSync(lockPath, "wx", privateFileMode);
-      chmodSync(lockPath, privateFileMode);
-      break;
-    } catch {
-      if (Date.now() >= deadline) {
-        throw new Error(`run is locked: ${runId}`);
-      }
-      sleepSync(10);
-    }
-  }
-  writeFileSync(fd, `${process.pid}\n`);
-  return () => {
-    closeSync(fd);
-    rmSync(lockPath, { force: true });
-  };
-}
-
-function sleepSync(milliseconds: number): void {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds);
+  return acquireRunStoreLock(lockPath, runId);
 }
 
 function requireRun(env: Env, runId: string): RunRecord {
@@ -448,7 +438,7 @@ function requireNode(run: RunRecord, nodeId: string): RunNode {
 function emptyRun(runId: string): RunRecord {
   const now = new Date().toISOString();
   return {
-    version: 1,
+    version: 2,
     runId,
     createdAt: now,
     updatedAt: now,

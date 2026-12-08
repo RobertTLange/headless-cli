@@ -74,9 +74,11 @@ headless codex --prompt "Run the tests and fix failures" --model gpt-5 --reasoni
 # Select a Codex configuration profile for this invocation.
 headless codex --prompt "Review the architecture" --profile research
 
-# Opt into provider Fast mode for a Codex or Claude run. It is off by default.
+# Opt into provider Fast mode for a Codex or Claude run. Without --fast,
+# Headless preserves the backend's ambient/profile setting.
 headless codex --fast --prompt "Run the focused test suite"
 headless claude --fast --prompt "Review this pull request"
+headless codex --no-fast --prompt "Run at the standard service tier"
 
 # Read a prompt from a file and run from another repository.
 headless claude --prompt-file prompt.md --work-dir /path/to/project
@@ -120,6 +122,95 @@ headless --check
 ```
 
 When no agent is specified, Headless selects the first installed agent in this order: `codex`, `claude`, `pi`, `opencode`, `gemini`, `antigravity`, `cursor`. ACP-compatible agents are explicit-only: use `headless acp --acp-agent ...` or `headless acp --acp-command ...`.
+
+## Billing and subscription fallback
+
+Noninteractive Claude and Codex invocations default to `--billing auto`: use an
+available subscription, then switch once to paid authentication after a native
+subscription limit or a subscription-specific Codex model rejection. GPT-5.4
+and `gpt-5.4-2026-03-05` use OpenAI API billing directly. Other harnesses keep
+their native authentication.
+
+```bash
+headless codex --prompt "Run the experiment"                     # subscription first
+headless codex --model gpt-5.4 --prompt "Run the experiment"      # OpenAI API
+headless claude --billing subscription --prompt "Review results" # never switch to paid
+headless claude --billing api --prompt "Continue the experiment" # Amazon Bedrock
+```
+
+Codex API billing needs `CODEX_API_KEY` or `OPENAI_API_KEY`. Claude's paid route
+uses Amazon Bedrock, with an AWS region and credentials available to the native
+CLI; it retains the requested model and native Bedrock model mapping. An
+Anthropic API key alone does not configure this backup. For Docker/Modal, supply
+credentials accessible inside the container (for example AWS access key, secret,
+session token, and region); a host AWS profile or credential-file path alone is
+not portable.
+
+Policy precedence: `--billing` > `HEADLESS_BILLING` > `billing` in
+`[agents.claude]`/`[agents.codex]` > `auto`. Choose `subscription` to disallow paid
+fallback. Explicit custom Codex profiles/providers keep native auth under `auto`
+and cannot be combined with explicit subscription/API routing. With no detected
+subscription or configured backup, `auto` preserves native authentication.
+
+Fallback preserves the workspace, native session, permissions, reasoning effort,
+and original deadline. Completed work resumes with a continuation prompt; the
+original task is not replayed after partial execution. If safe resumption or
+backup credentials are unavailable, Headless exits with status 78. Generic
+errors, tool output, interruptions, and timeouts do not trigger fallback. Paid
+provider limits still apply; Headless does not impose a local dollar cap.
+
+The policy applies locally, in Docker, and in Modal. Docker keeps an anonymous
+private home across attempts, removes it after native success, and reports
+its retained path on failure for recovery. `--session` homes remain durable.
+On Windows, anonymous Docker runs share a Docker-managed volume across attempts;
+success removes it and failure reports its name for recovery. Named durable
+Docker sessions remain unsupported on Windows.
+Interactive/tmux invocations use native authentication; explicit `--billing`
+with `--tmux` is rejected.
+
+`--usage` includes `billing.attempts` with route, transition reason, and each
+attempt's usage/cost provenance. The top-level token counts aggregate attempts;
+mixed or missing cost bases leave aggregate cost unavailable instead of mixing
+estimates with reported charges. Subscription cost estimates are API list-price
+comparisons, not subscription charges. Auth changes affect child environments
+only; Headless never replaces shared login files.
+
+### Temporary Codex capacity failures
+
+Noninteractive Codex runs automatically retry the native terminal error
+`Selected model is at capacity. Please try a different model.` up to three times.
+Delays are 30, 60, and 120 seconds, each with ±20% jitter. Waiting counts against
+the original command timeout, and cancellation stops the wait immediately.
+
+Set `HEADLESS_CAPACITY_RETRIES=0` to disable these retries, or choose `1`, `2`, or
+`3` to set their limit. Other values are rejected before launching the agent.
+Capacity retries keep the same model, profile, permissions, and billing route.
+They resume the native session with a continuation prompt; without a session,
+Headless retries the original prompt only if no work has been observed.
+
+Retries apply to local, Docker, and Modal runs. Unnamed Docker runs keep a private
+native home across attempts, including subscription-only and API billing; success
+removes it and failure reports its location for recovery. Interactive/tmux launches
+remain under the native CLI's control. Assistant text, tool output, generic errors,
+and recoverable error notices do not trigger capacity retries.
+
+Each wait emits a stderr diagnostic and a `capacity_retry` event in streamed
+JSON/log output, with `retry`, `delayMs`, and `reason: "model-capacity"`.
+`--usage` includes every execution once in `billing.attempts`, with
+`retryReason: "model-capacity"` on executions caused by capacity retries. The
+three capacity retries and the existing single billing fallback have independent
+budgets, allowing at most five executions per invocation. Exhausted capacity
+retries preserve the last failure status and transcript.
+
+### Empty Pi completions
+
+Pi can finish artifact-producing work with an empty final assistant message.
+Headless accepts that as success when Pi's native terminal event confirms a normal
+completion and the process exits successfully. Plain output contains no invented
+answer; `--usage` still reports usage, and SDK results contain `finalMessage: ""`.
+An incomplete lifecycle or native error remains a failure, including when earlier
+assistant progress text exists. Legacy message-only output remains supported.
+Artifact validation remains the caller's responsibility.
 
 ## Native TUI Completion
 

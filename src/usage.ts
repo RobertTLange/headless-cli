@@ -1,7 +1,11 @@
 import type { AgentName } from "./types.js";
+import type { ModelsDevPricingData } from "./models-dev.js";
+import { OpencodeUsageAccumulator } from "./opencode-usage.js";
+
+export { fetchModelsDevPricing } from "./models-dev.js";
 
 type JsonRecord = Record<string, unknown>;
-type PricingData = Record<string, { models?: Record<string, PricingModel> }>;
+type PricingData = ModelsDevPricingData;
 
 interface PricingModel {
   id?: string;
@@ -291,14 +295,18 @@ function extractClaudeUsage(records: JsonRecord[], context: UsageContext): Usage
   const usage = asRecord(record.usage);
   const model = extractModel(records, context) ?? firstModelFromUsage(record);
   const totalCost = asOptionalNumber(record.total_cost_usd);
-  return summarizeUsage({
-    agent: "claude",
-    provider: "anthropic",
-    model,
+  const tokens = {
     inputTokens: asNumber(usage.input_tokens),
     cacheReadTokens: asNumber(usage.cache_read_input_tokens),
     cacheWriteTokens: asNumber(usage.cache_creation_input_tokens),
     outputTokens: asNumber(usage.output_tokens),
+  };
+  return summarizeUsage({
+    agent: "claude",
+    provider: context.provider ?? "anthropic",
+    model,
+    ...tokens,
+    ...(context.provider ? { modelBreakdowns: [{ ...tokens, provider: context.provider, model, allowProviderSearch: false }] } : {}),
     cost: totalCost === undefined ? null : nativeCost(totalCost),
     costBasis: totalCost === undefined ? null : "native-reported",
     pricingSource: totalCost === undefined ? null : "native",
@@ -414,63 +422,100 @@ function extractGeminiUsage(records: JsonRecord[], context: UsageContext): Usage
 }
 
 function extractOpencodeUsage(records: JsonRecord[], context: UsageContext): UsageSummary | undefined {
-  const record = latestRecordWith(records, (item) => {
-    const tokens = asRecord(asRecord(item.part).tokens);
-    const cache = asRecord(tokens.cache);
-    return hasNumericField(tokens, ["input", "output", "reasoning"]) || hasNumericField(cache, ["read", "write"]);
-  });
-  if (!record) return undefined;
-  const part = asRecord(record.part);
-  const tokens = asRecord(part.tokens);
-  const cache = asRecord(tokens.cache);
+  const steps = new OpencodeUsageAccumulator();
+  for (const record of records) steps.add(record);
+  const parts = steps.parts();
+  if (parts.length === 0) return undefined;
+  const tokens = parts.map((part) => asRecord(part.tokens));
+  const sumTokens = (field: string) => tokens.reduce((sum, token) => sum + asNumber(token[field]), 0);
+  const sumCache = (field: string) => tokens.reduce((sum, token) => sum + asNumber(asRecord(token.cache)[field]), 0);
+  const costs = parts.map((part) => asOptionalNumber(part.cost));
+  const totalCost = costs.every((cost) => cost !== undefined)
+    ? roundCost(costs.reduce((sum, cost) => sum + cost, 0))
+    : undefined;
   const requested = requestedProviderModel(context);
-  const totalCost = asOptionalNumber(part.cost);
+  const model = extractModel(records, context);
+  const usage = {
+    inputTokens: sumTokens("input"),
+    cacheReadTokens: sumCache("read"),
+    cacheWriteTokens: sumCache("write"),
+    outputTokens: sumTokens("output"),
+    reasoningOutputTokens: sumTokens("reasoning"),
+  };
   return summarizeUsage({
     agent: "opencode",
     provider: requested.provider,
-    model: extractModel(records, context),
-    inputTokens: asNumber(tokens.input),
-    cacheReadTokens: asNumber(cache.read),
-    cacheWriteTokens: asNumber(cache.write),
-    outputTokens: asNumber(tokens.output),
-    reasoningOutputTokens: asNumber(tokens.reasoning),
+    model,
+    ...usage,
     reasoningOutputIncludedInOutput: false,
     cost: totalCost === undefined ? null : nativeCost(totalCost),
     costBasis: totalCost === undefined ? null : "native-reported",
     pricingSource: totalCost === undefined ? null : "native",
     pricingStatus: totalCost === undefined ? "missing" : "native",
+    modelBreakdowns: totalCost === undefined ? [{
+      provider: requested.provider,
+      model,
+      inputTokens: usage.inputTokens,
+      cacheReadTokens: usage.cacheReadTokens,
+      cacheWriteTokens: usage.cacheWriteTokens,
+      outputTokens: usage.outputTokens + usage.reasoningOutputTokens,
+    }] : undefined,
   });
 }
 
-function extractPiUsage(records: JsonRecord[], context: UsageContext): UsageSummary | undefined {
-  const record = latestRecordWith(records, (item) =>
-    hasNumericField(asRecord(asRecord(item.message).usage), ["input", "cacheRead", "cacheWrite", "output"]),
+function aggregatePiCost(usages: JsonRecord[]): UsageCostBreakdown | null {
+  const costs = usages.map((usage) => {
+    const rawCost = asRecord(usage.cost);
+    const total = asOptionalNumber(rawCost.total);
+    return total === undefined
+      ? null
+      : nativeCost(total, {
+          input: asOptionalNumber(rawCost.input),
+          cacheRead: asOptionalNumber(rawCost.cacheRead),
+          cacheWrite: asOptionalNumber(rawCost.cacheWrite),
+          output: asOptionalNumber(rawCost.output),
+        });
+  });
+  if (costs.some((cost) => cost === null)) return null;
+  return (costs as UsageCostBreakdown[]).reduce(
+    (sum, cost) => addCost(sum, cost),
+    { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, total: 0 },
   );
-  if (!record) return undefined;
-  const message = asRecord(record.message);
-  const usage = asRecord(message.usage);
-  const cost = asRecord(usage.cost);
-  const totalCost = asOptionalNumber(cost.total);
+}
+
+function sumPiUsage(usages: JsonRecord[], field: string): number {
+  return usages.reduce((sum, usage) => sum + asNumber(usage[field]), 0);
+}
+
+const piUsageFields = ["input", "cacheRead", "cacheWrite", "output"] as const;
+
+function hasCompletePiUsage(usage: JsonRecord): boolean {
+  return piUsageFields.every((field) => isNonNegativeFiniteNumber(usage[field]));
+}
+
+function extractPiUsage(records: JsonRecord[], context: UsageContext): UsageSummary | undefined {
+  const messages = records
+    .filter((record) => asString(record.type) === "message_end")
+    .map((record) => asRecord(record.message))
+    .filter((message) => asString(message.role) === "assistant");
+  const message = messages.at(-1);
+  if (!message) return undefined;
+  const usages = messages.map((item) => asRecord(item.usage));
+  const usageComplete = usages.every(hasCompletePiUsage);
+  const cost = usageComplete ? aggregatePiCost(usages) : null;
   return summarizeUsage({
     agent: "pi",
     provider: asString(message.provider).trim() || extractProvider(records, context, "pi"),
     model: asString(message.model).trim() || extractModel(records, context),
-    inputTokens: asNumber(usage.input),
-    cacheReadTokens: asNumber(usage.cacheRead),
-    cacheWriteTokens: asNumber(usage.cacheWrite),
-    outputTokens: asNumber(usage.output),
-    cost:
-      totalCost === undefined
-        ? null
-        : nativeCost(totalCost, {
-            input: asOptionalNumber(cost.input),
-            cacheRead: asOptionalNumber(cost.cacheRead),
-            cacheWrite: asOptionalNumber(cost.cacheWrite),
-            output: asOptionalNumber(cost.output),
-          }),
-    costBasis: totalCost === undefined ? null : "native-reported",
-    pricingSource: totalCost === undefined ? null : "native",
-    pricingStatus: totalCost === undefined ? "missing" : "native",
+    inputTokens: sumPiUsage(usages, "input"),
+    cacheReadTokens: sumPiUsage(usages, "cacheRead"),
+    cacheWriteTokens: sumPiUsage(usages, "cacheWrite"),
+    outputTokens: sumPiUsage(usages, "output"),
+    usageStatus: usageComplete ? "reported" : "missing",
+    cost,
+    costBasis: cost ? "native-reported" : null,
+    pricingSource: cost ? "native" : null,
+    pricingStatus: cost ? "native" : "missing",
   });
 }
 
@@ -552,7 +597,8 @@ function pricingModelCandidates(model: string): string[] {
 function priceTokens(tokens: number, rate: number | undefined): number | undefined {
   if (tokens === 0) return 0;
   if (rate === undefined) return undefined;
-  return (tokens * rate) / 1_000_000;
+  const price = (tokens * rate) / 1_000_000;
+  return Number.isFinite(price) ? price : undefined;
 }
 
 function roundCost(value: number): number {
@@ -571,7 +617,9 @@ function addCost(left: UsageCostBreakdown, right: UsageCostBreakdown): UsageCost
 
 function priceUsagePart(part: UsagePart, pricingData: PricingData): UsageCostBreakdown | undefined {
   if (!part.provider && part.allowProviderSearch === false) return undefined;
-  const pricing = findPricingModel(pricingData, part.provider ?? null, part.model ?? null);
+  const providers = part.allowProviderSearch === false && part.provider
+    ? { [part.provider]: pricingData[part.provider] ?? {} } : pricingData;
+  const pricing = findPricingModel(providers, part.provider ?? null, part.model ?? null);
   const cost = pricing?.model.cost;
   if (!cost) return undefined;
   const input = priceTokens(part.inputTokens, cost.input);
@@ -626,12 +674,4 @@ export function priceUsageSummary(summary: UsageSummary, pricingData: PricingDat
     pricingSource: "models.dev",
     pricingStatus: "priced",
   };
-}
-
-export async function fetchModelsDevPricing(): Promise<PricingData> {
-  const response = await fetch("https://models.dev/api.json");
-  if (!response.ok) {
-    throw new Error(`models.dev pricing request failed: ${response.status}`);
-  }
-  return (await response.json()) as PricingData;
 }

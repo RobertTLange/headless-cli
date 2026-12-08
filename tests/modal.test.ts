@@ -26,6 +26,9 @@ import {
   type ModalWriteStreamLike,
 } from "../src/modal.ts";
 import { quoteCommand } from "../src/shell.ts";
+import { PiCompletionObserver } from "../src/pi-completion.ts";
+import { buildAgentCommand } from "../src/agents.ts";
+import { runWithBilling } from "../src/billing-run.ts";
 
 test("default Modal image is immutable", () => {
   assert.equal(
@@ -910,3 +913,129 @@ class FakeChunkedReadStream<R extends string | Uint8Array> implements ModalReadS
     } as ReadableStreamDefaultReader<R>;
   }
 }
+
+test("Modal billing retries share sandbox, observe captured output and mask inherited secrets", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "headless-modal-billing-"));
+  try {
+    const work = join(dir, "work");
+    const remote = join(dir, "remote");
+    mkdirSync(work);
+    mkdirSync(remote);
+    initGitWorkdir(work);
+    const sandbox = new FakeSandbox(remote);
+    const client = new FakeModalClient(sandbox);
+    const observed: string[] = [];
+    let calls = 0;
+    const result = await executeModalAgent({
+      agent: "codex", appName: "test", command: { command: "codex", args: [] },
+      cpu: 1, env: { HOME: join(dir, "home"), OPENAI_API_KEY: "subscription-must-mask" },
+      image: DEFAULT_MODAL_IMAGE, includeGit: false, memoryMiB: 1024,
+      modalEnv: ["OPENAI_API_KEY=explicit-must-mask"], modalSecrets: ["secret"],
+      stdout: () => assert.fail("capture mode must not stream"), stderr: () => {},
+      stdoutHandling: "capture", timeoutSeconds: 60, workDir: work, clientFactory: async () => client,
+      invoke: async (execute) => {
+        await execute({ command: "codex", args: ["first"] }, { OPENAI_API_KEY: undefined }, 50, (text) => observed.push(text));
+        calls++;
+        assert.equal(sandbox.agentEnv?.OPENAI_API_KEY, undefined);
+        const first = sandbox.agentCommand!;
+        assert.ok(first.includes("-u"));
+        assert.match(first[2], /headless-host-home/);
+        const second = await execute({ command: "codex", args: ["resume"] }, { OPENAI_API_KEY: "paid" }, 20, (text) => observed.push(text));
+        calls++;
+        assert.equal(sandbox.agentEnv?.OPENAI_API_KEY, "paid");
+        assert.doesNotMatch(sandbox.agentCommand![2], /headless-host-home/);
+        return second;
+      },
+    });
+    assert.equal(calls, 2);
+    assert.equal(observed.length, 2);
+    assert.equal(result.code, 0);
+    assert.equal(sandbox.commands.filter((command) => command[0] === "/usr/bin/tar" && command[1] === "-czf").length, 1);
+    assert.equal(sandbox.terminated, true);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("Modal capacity failure resumes in the same sandbox without repeating bootstrap", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "headless-modal-capacity-"));
+  try {
+    const work = join(dir, "work"), remote = join(dir, "remote");
+    mkdirSync(work);
+    mkdirSync(remote);
+    initGitWorkdir(work);
+    const nativeId = "12345678-1234-1234-1234-123456789abc";
+    const trace = [
+      { type: "thread.started", thread_id: nativeId },
+      { type: "turn.failed", error: { message: "Selected model is at capacity. Please try a different model." } },
+    ].map((event) => `${JSON.stringify(event)}\n`);
+    const sandbox = new FakeSandbox(remote, { agentStdoutChunks: trace });
+    const client = new FakeModalClient(sandbox);
+    const env = { HOME: join(dir, "home"), OPENAI_API_KEY: "test-api" };
+    const delays: number[] = [];
+    const result = await executeModalAgent({
+      agent: "codex", appName: "test", command: buildAgentCommand("codex", { prompt: "task" }, env),
+      cpu: 1, env, image: DEFAULT_MODAL_IMAGE, includeGit: false, memoryMiB: 1024,
+      modalEnv: [], modalSecrets: [], stdout: () => {}, stderr: () => {},
+      stdoutHandling: "capture", timeoutSeconds: 180, workDir: work, clientFactory: async () => client,
+      invoke: async (execute) => (await runWithBilling({
+        agent: "codex", mode: "api", env, options: { prompt: "task" }, timeoutSeconds: 180,
+        random: () => 0.5,
+        sleep: async (delay) => {
+          delays.push(delay);
+          sandbox.options.agentStdoutChunks = [
+            JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "finished" } }) + "\n",
+            JSON.stringify({ type: "turn.completed", usage: {} }) + "\n",
+          ];
+        },
+        execute: (attempt) => execute(buildAgentCommand("codex", attempt.options, attempt.env),
+          attempt.env, attempt.timeoutSeconds!, attempt.observe),
+      })).result,
+    });
+    assert.equal(result.code, 0);
+    assert.deepEqual(delays, [30000]);
+    const executions = sandbox.commands.filter((command) => command[0] === "sh");
+    assert.equal(executions.length, 2);
+    assert.match(executions[0][2], /headless-host-home/);
+    assert.doesNotMatch(executions[1][2], /headless-host-home/);
+    assert.ok(executions[1].includes("resume") && executions[1].includes(nativeId));
+    assert.equal(sandbox.terminated, true);
+    assert.equal(client.closed, true);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("explicit undefined command credentials cannot be reintroduced by forwarding", () => {
+  assert.equal(collectModalEnv({ OPENAI_API_KEY: "parent" }, { OPENAI_API_KEY: undefined }, ["OPENAI_API_KEY=explicit"]).OPENAI_API_KEY, undefined);
+});
+
+test("Modal observes empty Pi completion before captured stdout is truncated", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "headless-modal-pi-completion-"));
+  try {
+    const work = join(dir, "work"), remote = join(dir, "remote");
+    mkdirSync(work);
+    mkdirSync(remote);
+    initGitWorkdir(work);
+    const trace = [
+      { type: "agent_start" },
+      { type: "agent_end", messages: [
+        { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "" }] },
+      ] },
+      { type: "agent_settled" },
+    ].map((record) => `${JSON.stringify(record)}\n`);
+    const sandbox = new FakeSandbox(remote, { agentStdoutChunks: trace });
+    const observer = new PiCompletionObserver();
+    const result = await executeModalAgent({
+      agent: "pi", appName: "test", command: { command: "pi", args: ["--mode", "json"] },
+      cpu: 1, env: { HOME: join(dir, "home") }, image: DEFAULT_MODAL_IMAGE,
+      includeGit: false, memoryMiB: 1024, modalEnv: [], modalSecrets: [],
+      stdout: () => assert.fail("capture mode must not stream"), stderr: () => {},
+      stdoutHandling: "capture", maxCapturedStdoutBytes: 30, timeoutSeconds: 60,
+      workDir: work, clientFactory: async () => new FakeModalClient(sandbox),
+      invoke: (execute) => execute({ command: "pi", args: ["--mode", "json"] }, {}, 50,
+        (text) => observer.write(text)),
+    });
+    observer.end();
+    assert.equal(result.code, 0);
+    assert.doesNotMatch(result.stdout, /agent_end/);
+    assert.deepEqual(observer.outcome, { status: "success", finalMessage: "" });
+    assert.equal(sandbox.terminated, true);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

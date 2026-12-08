@@ -1,12 +1,21 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 
 import { runCli } from "../src/cli.ts";
-import { acquireNodeLock, appendNodeLog, nodeLockPath, readRun, registerNode, updateNodeStatus } from "../src/runs.ts";
+import {
+  acquireNodeLock,
+  appendNodeLog,
+  nodeLockPath,
+  readRun,
+  registerNode,
+  runDirectory,
+  updateNodeStatus,
+  writeRun,
+} from "../src/runs.ts";
 import { expandTeamSpecs, parseTeamSpec } from "../src/teams.ts";
 
 async function writeExecutable(path: string, source: string): Promise<void> {
@@ -88,7 +97,7 @@ test("run store registers nodes, records dependencies, and rejects concurrent lo
     });
     const run = readRun(env, "auth");
     assert.equal(run?.nodes["worker-1"].dependsOn[0], "explorer");
-    assert.equal(run?.nodes["worker-1"].fast, false);
+    assert.equal(run?.nodes["worker-1"].fast, undefined);
     assert.equal(run?.nodes["worker-1"].logs?.stdout.endsWith("latest.stdout.log"), true);
     assert.equal(existsSync(join(env.HOME, ".headless", "runs", "auth", "run.json")), true);
     registerNode(env, {
@@ -120,6 +129,45 @@ test("run store registers nodes, records dependencies, and rejects concurrent lo
   }
 });
 
+test("run store migrates legacy implicit standard mode to ambient", () => {
+  const dir = mkdtempSync(join(tmpdir(), "headless-run-test-"));
+  try {
+    const env = { HOME: join(dir, "home") };
+    const runDir = join(env.HOME, ".headless", "runs", "legacy");
+    mkdirSync(runDir, { recursive: true });
+    writeFileSync(join(runDir, "run.json"), JSON.stringify({
+      version: 1,
+      runId: "legacy",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      nodes: {
+        worker: {
+          runId: "legacy",
+          nodeId: "worker",
+          role: "worker",
+          agent: "codex",
+          coordination: "session",
+          status: "idle",
+          dependsOn: [],
+          planned: true,
+          unplanned: false,
+          fast: false,
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+      },
+      events: [],
+    }));
+
+    const migrated = readRun(env, "legacy");
+
+    assert.equal(migrated?.version, 2);
+    assert.equal(migrated?.nodes.worker.fast, undefined);
+  } finally {
+    rmSync(dir, { force: true, recursive: true });
+  }
+});
+
 test("run store writes private run files, logs, and locks", () => {
   const dir = mkdtempSync(join(tmpdir(), "headless-run-test-"));
   const previousUmask = process.umask(0);
@@ -146,12 +194,38 @@ test("run store writes private run files, logs, and locks", () => {
 
     const release = acquireNodeLock(env, "auth", "worker-1");
     try {
-      assert.equal(modeOf(nodeLockPath(env, "auth", "worker-1")), 0o600);
+      assert.equal(modeOf(nodeLockPath(env, "auth", "worker-1")), 0o700);
     } finally {
       release();
     }
   } finally {
     process.umask(previousUmask);
+    rmSync(dir, { force: true, recursive: true });
+  }
+});
+
+test("run store removes its temporary state file after replacement fails", () => {
+  const dir = mkdtempSync(join(tmpdir(), "headless-run-test-"));
+  try {
+    const env = { ...process.env, HOME: join(dir, "home") };
+    registerNode(env, {
+      runId: "auth",
+      nodeId: "worker-1",
+      role: "worker",
+      agent: "codex",
+      coordination: "oneshot",
+      status: "idle",
+      planned: true,
+    });
+    const run = readRun(env, "auth");
+    assert.ok(run);
+    const statePath = join(runDirectory(env, "auth"), "run.json");
+    rmSync(statePath);
+    mkdirSync(statePath);
+
+    assert.throws(() => writeRun(env, run));
+    assert.equal(readdirSync(runDirectory(env, "auth")).some((name) => name.startsWith("run.json.tmp-")), false);
+  } finally {
     rmSync(dir, { force: true, recursive: true });
   }
 });
@@ -298,7 +372,7 @@ test("orchestrator run registers declared team and injects run context", async (
         "--team",
         "worker=2",
         "--team",
-        "claude/reviewer",
+        "gemini/reviewer",
         "--fast",
         "--prompt",
         "Build auth",
@@ -306,7 +380,7 @@ test("orchestrator run registers declared team and injects run context", async (
       { env, stdout: (text) => stdout.push(text), stderr: (text) => stderr.push(text) },
     );
 
-    assert.equal(code, 0);
+    assert.equal(code, 0, stderr.join(""));
     assert.equal(stdout.join(""), "orchestrator final\n");
     assert.match(stderr.join(""), /^\d{2}:\d{2}:\d{2} INFO  auth started orchestrator \(4 nodes,/m);
     assert.match(stderr.join(""), /^\d{2}:\d{2}:\d{2} INFO  auth orchestrator starting -> busy/m);
@@ -325,7 +399,7 @@ test("orchestrator run registers declared team and injects run context", async (
     assert.equal(run?.nodes.orchestrator.fast, true);
     assert.equal(run?.nodes["worker-1"].fast, true);
     assert.equal(run?.nodes["worker-2"].fast, true);
-    assert.equal(run?.nodes.reviewer.fast, true);
+    assert.equal(run?.nodes.reviewer.fast, undefined);
     assert.equal(run?.nodes.reviewer.role, "reviewer");
     const orchestratorLog = readFileSync(run?.nodes.orchestrator.logs?.stdout ?? "", "utf8");
     assert.match(orchestratorLog, /node invocation/);
@@ -475,7 +549,7 @@ test("direct run-node launches do not inherit fast mode across agents", async ()
 
     const node = readRun(env, "auth")?.nodes["worker-1"];
     assert.equal(node?.agent, "gemini");
-    assert.equal(node?.fast, false);
+    assert.equal(node?.fast, undefined);
     assert.equal(node?.profile, undefined);
   } finally {
     rmSync(dir, { force: true, recursive: true });
@@ -1019,6 +1093,8 @@ test("run wait reconciles completed tmux nodes from native transcripts", async (
         "",
       ].join("\n"),
     );
+    const transcriptTime = new Date(Date.now() + 1000);
+    utimesSync(transcriptPath, transcriptTime, transcriptTime);
 
     const stdout: string[] = [];
     assert.equal(
@@ -1282,6 +1358,7 @@ test("run message --async records busy status, logs output, and marks completion
     const binDir = join(dir, "bin");
     const fakeHeadless = join(binDir, "headless");
     const captureFile = join(dir, "headless-args.jsonl");
+    const childStartedFile = join(dir, "child-started");
     mkdirSync(home);
     await writeExecutable(
       fakeHeadless,
@@ -1306,12 +1383,20 @@ test("run message --async records busy status, logs output, and marks completion
         "  const dir = path.join(process.env.HOME, '.headless', 'runs', runId, 'nodes', nodeId);",
         "  fs.mkdirSync(dir, { recursive: true });",
         "  fs.appendFileSync(path.join(dir, 'latest.stdout.log'), 'async child output\\n');",
+        "  fs.writeFileSync(process.env.HEADLESS_CHILD_STARTED, 'started\\n');",
+        "  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000);",
         "}",
         "console.log('async child output should not be wrapper-redirected');",
         "",
       ].join("\n"),
     );
-    const env = { ...process.env, HEADLESS_CAPTURE: captureFile, HEADLESS_CLI_BIN: fakeHeadless, HOME: home };
+    const env = {
+      ...process.env,
+      HEADLESS_CAPTURE: captureFile,
+      HEADLESS_CHILD_STARTED: childStartedFile,
+      HEADLESS_CLI_BIN: fakeHeadless,
+      HOME: home,
+    };
     registerNode(env, {
       runId: "auth",
       nodeId: "worker-1",
@@ -1332,6 +1417,17 @@ test("run message --async records busy status, logs output, and marks completion
       0,
     );
     assert.equal(readRun(env, "auth")?.nodes["worker-1"].status, "busy");
+    await waitFor(() => existsSync(childStartedFile));
+    const lockedStderr: string[] = [];
+    assert.equal(
+      await runCli(["run", "message", "auth", "worker-1", "--prompt", "overlap", "--async"], {
+        env,
+        stdout: () => undefined,
+        stderr: (text) => lockedStderr.push(text),
+      }),
+      2,
+    );
+    assert.match(lockedStderr.join(""), /node is locked: worker-1/);
     await waitFor(() => readRun(env, "auth")?.nodes["worker-1"].status === "idle");
     const stdoutLog = readRun(env, "auth")?.nodes["worker-1"].logs?.stdout ?? "";
     await waitFor(() => existsSync(stdoutLog) && readFileSync(stdoutLog, "utf8").includes("async child output"));
@@ -1339,6 +1435,11 @@ test("run message --async records busy status, logs output, and marks completion
     assert.match(stdoutText, /previous output/);
     assert.doesNotMatch(stdoutText, /marked fake/);
     assert.doesNotMatch(stdoutText, /wrapper-redirected/);
+    await waitFor(
+      () => !existsSync(nodeLockPath(env, "auth", "worker-1"))
+        && !existsSync(`${nodeLockPath(env, "auth", "worker-1")}.owner`),
+    );
+    acquireNodeLock(env, "auth", "worker-1")();
   } finally {
     rmSync(dir, { force: true, recursive: true });
   }
@@ -1455,13 +1556,13 @@ test("run message --async uses HEADLESS_BIN for detached child invocations", asy
     const calls = readFileSync(captureFile, "utf8").trim().split("\n").map((line) => JSON.parse(line));
     assert.deepEqual(calls[0].slice(0, 7), ["codex", "--role", "worker", "--coordination", "oneshot", "--run", "auth"]);
     assert.equal(calls[0].includes("--fast"), true);
-    assert.deepEqual(calls.at(-1), ["run", "mark", "auth", "worker-1", "--status", "idle"]);
+    assert.equal(calls.length, 1);
   } finally {
     rmSync(dir, { force: true, recursive: true });
   }
 });
 
-test("run message --async print-command uses a non-login shell to preserve PATH", async () => {
+test("run message --async print-command renders an executable async invocation without mutating state", async () => {
   const dir = mkdtempSync(join(tmpdir(), "headless-run-test-"));
   try {
     const env = { ...process.env, HOME: join(dir, "home") };
@@ -1485,9 +1586,8 @@ test("run message --async print-command uses a non-login shell to preserve PATH"
       0,
     );
     const output = stdout.join("");
-    assert.match(output, /^sh -c /);
-    assert.match(output, /trap /);
-    assert.doesNotMatch(output, /^sh -lc /);
+    assert.match(output, /^headless run message auth explorer-1 --prompt continue --async/);
+    assert.doesNotMatch(output, /^sh /);
     assert.equal(readRun(env, "auth")?.nodes["explorer-1"].status, "idle");
     assert.equal(readRun(env, "auth")?.nodes["explorer-1"].lastMessage, undefined);
   } finally {

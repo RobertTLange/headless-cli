@@ -4,18 +4,22 @@ import {
   closeSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   openSync,
   readFileSync,
   readdirSync,
   realpathSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { runAcpClient, runAcpStdioAgent } from "./acp.js";
 import { randomUUID } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
+import { constants as osConstants, tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
+import { PiCompletionObserver } from "./pi-completion.js";
 
 import {
   buildAgentCommand,
@@ -37,6 +41,10 @@ import {
   waitTierForAgent,
 } from "./agents.js";
 import { prepareAntigravityUsageCapture, type AntigravityUsageCapture } from "./antigravity-usage.js";
+import { BillingError, prepareBillingAttempt, prepareBillingPreview, resolveBillingMode } from "./billing.js";
+import { runWithBilling, type BillingExecutionAttempt, type BillingRunResult } from "./billing-run.js";
+import { resolveCapacityRetries, waitForCapacityRetry } from "./capacity-retry.js";
+import { buildDockerBillingVolumeInitCommand, removeDockerBillingVolume } from "./docker-billing.js";
 import { checkAgents, checkDocker, commandExists, commandForAgent, renderAgentChecks, renderDockerCheck } from "./check.js";
 import {
   BUILTIN_AGENT_DEFAULTS,
@@ -81,6 +89,7 @@ import {
   priceUsageSummary,
   type UsageContext,
 } from "./output.js";
+import { modelsDevCachePath } from "./models-dev.js";
 import {
   deriveNativeTranscriptActivity,
   indexNativeAssistantCompletion,
@@ -99,14 +108,17 @@ import {
 } from "./launch-lock.js";
 import { forceKillWindowsProcessTree } from "./process-tree.js";
 import { compactOversizedTraceLine } from "./relevant-trace.js";
+import { OpencodeUsageAccumulator } from "./opencode-usage.js";
 import { handleRunCommand as handleRunCommandImpl } from "./run-commands.js";
 import { handleCronCommand as handleCronCommandImpl, type CronCommand } from "./cron-commands.js";
 import { runCronDaemon } from "./cron.js";
 import { extractRunNodeMetrics } from "./run-metrics.js";
 import { createRunStatusReporter, parseRunStatusIntervalMs } from "./run-status.js";
+import { isRunStoreLockSignalListener, waitForNodeStoreLockOwner } from "./run-storage.js";
 import {
   appendNodeLog,
   completeIdleRunNodes,
+  nodeLockPath,
   readRun,
   registerNode,
   runDirectory,
@@ -143,9 +155,10 @@ import {
   type RunStatus,
 } from "./roles.js";
 import { expandTeamSpecs } from "./teams.js";
-import type { AgentName, AllowMode, BuildOptions, BuiltCommand, Env, ReasoningEffort } from "./types.js";
+import type { AgentName, AllowMode, BillingMode, BuildOptions, BuiltCommand, Env, ReasoningEffort } from "./types.js";
 
 interface ParsedArgs {
+  billing?: BillingMode;
   capabilities: boolean;
   attach: boolean;
   attachSession?: string;
@@ -237,6 +250,8 @@ interface CliDeps {
   stderrIsTTY?: boolean;
   stdout?: (text: string) => void;
   stderr?: (text: string) => void;
+  capacityRetrySleep?: (delayMs: number, signal?: AbortSignal) => Promise<void>;
+  capacityRetryRandom?: () => number;
 }
 
 class CliError extends Error {
@@ -284,7 +299,9 @@ function usage(): string {
     "  --model <name>        Agent model override.",
     "  --profile <name>      Codex configuration profile.",
     "  --fast                Enable Fast mode for Codex or Claude.",
+    "  --no-fast             Disable ambient Fast mode for Codex or Claude.",
     "  --reasoning-effort, --effort <level> Reasoning effort: low, medium, high, or xhigh.",
+    "  --billing <auto|subscription|api> Subscription first (default); Claude API uses Bedrock.",
     "  --allow <mode>        Permission mode: none (no tools; claude and codex one-shot runs), read-only, or yolo.",
     "  --output-schema <path> JSON Schema file for the final message (claude and codex one-shot runs).",
     "  --acp-agent <id>      With acp, resolve an ACP server from the registry by id or name.",
@@ -455,8 +472,21 @@ function parseArgs(argv: string[]): ParsedArgs {
       case "--profile":
         parsed.profile = parseProfile(takeValue(args, arg));
         break;
+      case "--billing": {
+        const value = takeValue(args, arg);
+        if (value !== "auto" && value !== "subscription" && value !== "api") {
+          throw new CliError("--billing must be auto, subscription, or api");
+        }
+        parsed.billing = value;
+        break;
+      }
       case "--fast":
+        if (parsed.fast === false) throw new CliError("--fast and --no-fast are mutually exclusive");
         parsed.fast = true;
+        break;
+      case "--no-fast":
+        if (parsed.fast === true) throw new CliError("--fast and --no-fast are mutually exclusive");
+        parsed.fast = false;
         break;
       case "--reasoning-effort":
       case "--effort":
@@ -870,11 +900,12 @@ function unsupportedReasoningEffortWarning(
   agent: AgentName,
   effort: ReasoningEffort | undefined,
   mode: "headless" | "tmux",
+  opencodeTmuxEffortSupported = false,
 ): string | undefined {
   if (!effort) {
     return undefined;
   }
-  if (mode === "tmux" && agent === "opencode") {
+  if (mode === "tmux" && agent === "opencode" && !opencodeTmuxEffortSupported) {
     return "headless: reasoning effort is not supported by opencode in tmux mode and was ignored\n";
   }
   if (agent === "gemini" || agent === "antigravity") {
@@ -1103,6 +1134,7 @@ function selectDefaultAgent(env: Env, preferredAgent: AgentName | undefined): Ag
 
 interface ExecuteResult {
   code: number;
+  terminationSignal?: NodeJS.Signals;
   stdout: string;
   finalMessageTrace?: string;
   usageTrace?: string;
@@ -1153,21 +1185,18 @@ function usageContext(
   return { model: defaults.model };
 }
 
-async function buildUsageOutput(agent: AgentName, stdout: string, context: UsageContext): Promise<string> {
-  return `${JSON.stringify({ usage: await buildUsageReport(agent, stdout, context) })}\n`;
-}
-
 async function buildUsageReport(
   agent: AgentName,
   stdout: string,
   context: UsageContext,
+  env: Env,
 ): Promise<ReturnType<typeof priceUsageSummary>> {
   const summary = extractUsageSummary(agent, stdout, context);
   if (summary.usageStatus === "missing" || summary.pricingStatus === "native") {
     return priceUsageSummary(summary, {});
   }
   try {
-    const pricing = await fetchModelsDevPricing();
+    const pricing = await fetchModelsDevPricing({ cachePath: modelsDevCachePath(env) });
     return priceUsageSummary(summary, pricing);
   } catch {
     return priceUsageSummary(summary, {});
@@ -1768,6 +1797,7 @@ async function executeCommand(
       let traceBuffer = "";
       let traceRowDiscarded = false;
       const relevantTrace: string[] = [];
+      const opencodeUsage = agent === "opencode" ? new OpencodeUsageAccumulator() : undefined;
       let relevantTraceBytes = 0;
       const finalMessageTrace: string[] = [];
       let finalMessageTraceBytes = 0;
@@ -1775,6 +1805,7 @@ async function executeCommand(
       let settled = false;
       let timeout: NodeJS.Timeout | undefined;
       let termination: { code: number } | undefined;
+      let parentTerminationSignal: NodeJS.Signals | undefined;
       let forceKill: NodeJS.Timeout | undefined;
       let forceFinish: NodeJS.Timeout | undefined;
       let forceDrain: NodeJS.Timeout | undefined;
@@ -1792,6 +1823,7 @@ async function executeCommand(
       const codexIdentityPattern = /"type"\s*:\s*"thread\.started"/;
       const appendRelevantTrace = (line: string) => {
         let trimmed = line.trim();
+        if (opencodeUsage?.addLine(trimmed)) return;
         if (!trimmed || !relevantTracePattern.test(trimmed)) return;
         let entryBytes = Buffer.byteLength(trimmed, "utf8") + 1;
         if (entryBytes > maxRelevantTraceBytes) {
@@ -1857,7 +1889,7 @@ async function executeCommand(
         traceBuffer = "";
       };
       const readRelevantTrace = () => {
-        const rollingTrace = relevantTrace.join("");
+        const rollingTrace = relevantTrace.join("") + (opencodeUsage?.trace() ?? "");
         return pinnedIdentityTrace && !rollingTrace.includes(pinnedIdentityTrace)
           ? `${pinnedIdentityTrace}${rollingTrace}`
           : rollingTrace;
@@ -1886,16 +1918,29 @@ async function executeCommand(
         result.usageTrace = readRelevantTrace() || undefined;
         result.stdoutReceived = stdoutReceived;
         result.stdoutEndsWithNewline = stdoutEndsWithNewline;
+        result.terminationSignal ??= parentTerminationSignal;
         resolve(result);
       };
-      const ownsChildProcessGroup =
-        process.platform !== "win32" &&
-        (options.timeoutSeconds !== undefined || options.cleanupBeforeParentSignalExit !== undefined);
-      const handlesParentSignals = ownsChildProcessGroup || options.cleanupBeforeParentSignalExit !== undefined;
+      const asyncMessageWorker = env.HEADLESS_ASYNC_MESSAGE_WORKER === "1";
+      const ownsChildProcessGroup = !asyncMessageWorker && process.platform !== "win32" && (
+        options.timeoutSeconds !== undefined
+        || options.cleanupBeforeParentSignalExit !== undefined
+      );
+      const handlesParentSignals = asyncMessageWorker
+        || ownsChildProcessGroup
+        || agent === "codex"
+        || options.cleanupBeforeParentSignalExit !== undefined;
+      waitForAsyncMessageOwnership(env, command);
+      let childEnv = commandEnv(env, command);
+      if (asyncMessageWorker) {
+        childEnv = { ...childEnv };
+        delete childEnv.HEADLESS_ASYNC_MESSAGE_OWNER_PID;
+        delete childEnv.HEADLESS_ASYNC_MESSAGE_WORKER;
+      }
       const child = spawn(command.command, command.args, {
         cwd,
         detached: ownsChildProcessGroup,
-        env: commandEnv(env, command) as NodeJS.ProcessEnv,
+        env: childEnv as NodeJS.ProcessEnv,
         stdio,
       });
 
@@ -1938,6 +1983,7 @@ async function executeCommand(
           child.stderr?.destroy();
           finish({
             code: signal ? 1 : (code ?? 1),
+            ...(signal ? { terminationSignal: signal } : {}),
             stdout: capturedStdout,
             stdoutReceived,
             stdoutEndsWithNewline,
@@ -1955,6 +2001,7 @@ async function executeCommand(
         };
         for (const signal of parentExitSignals()) {
           const handler = () => {
+            parentTerminationSignal = signal;
             const inheritedListeners = options.inheritedSignalListeners?.get(signal);
             const hasExternalListener = inheritedListeners
               ? process.listeners(signal).some((listener) => inheritedListeners.has(listener))
@@ -2094,7 +2141,8 @@ async function executeCommand(
           signalChildTree("SIGKILL");
         }
         if (signal) {
-          finish({ code: termination?.code ?? 1, stdout: capturedStdout, stdoutReceived, stdoutEndsWithNewline });
+          finish({ code: termination?.code ?? 1, terminationSignal: signal,
+            stdout: capturedStdout, stdoutReceived, stdoutEndsWithNewline });
           return;
         }
         finish({ code: termination?.code ?? code ?? 1, stdout: capturedStdout, stdoutReceived, stdoutEndsWithNewline });
@@ -3001,18 +3049,72 @@ async function claimNewTranscriptPath(
   }
 }
 
+function deleteTmuxSessionSync(sessionName: string, env: Env, stderr: (text: string) => void): number {
+  const result = spawnSync("tmux", ["kill-session", "-t", sessionName], {
+    env: env as NodeJS.ProcessEnv,
+    encoding: "utf8",
+    stdio: ["ignore", "ignore", "pipe"],
+    timeout: 2000,
+    killSignal: "SIGKILL",
+  });
+  if (result.status === 0) {
+    return 0;
+  }
+  const errorText = `${result.stderr ?? ""}`;
+  if (errorText.includes("no server running") || errorText.includes("can't find session")) {
+    return 0;
+  }
+  if (errorText) {
+    stderr(errorText);
+  }
+  return result.status ?? 1;
+}
+
 async function deleteTmuxSession(sessionName: string, env: Env, stderr: (text: string) => void): Promise<number> {
-  const result = await captureSimpleCommand({ command: "tmux", args: ["kill-session", "-t", sessionName] }, undefined, env);
-  if (result.code === 0) {
-    return 0;
+  return deleteTmuxSessionSync(sessionName, env, stderr);
+}
+
+function installTmuxExitCleanup(
+  sessionName: string,
+  env: Env,
+  stderr: (text: string) => void,
+  enabled: boolean,
+): () => void {
+  if (!enabled) return () => undefined;
+  const handlers = new Map<NodeJS.Signals, () => void>();
+  const remove = () => {
+    for (const [signal, handler] of handlers) process.off(signal, handler);
+  };
+  for (const signal of parentExitSignals()) {
+    const handler = () => {
+      const hasExternalListener = process.listeners(signal).some((listener) => listener !== handler);
+      deleteTmuxSessionSync(sessionName, env, stderr);
+      remove();
+      if (!hasExternalListener) process.kill(process.pid, signal);
+    };
+    handlers.set(signal, handler);
+    process.once(signal, handler);
   }
-  if (result.stderr.includes("no server running") || result.stderr.includes("can't find session")) {
-    return 0;
+  return remove;
+}
+
+async function withTmuxDeletion<T>(
+  sessionName: string,
+  env: Env,
+  stderr: (text: string) => void,
+  enabled: boolean,
+  action: () => Promise<T>,
+): Promise<{ value: T; deleteCode: number }> {
+  const removeExitCleanup = installTmuxExitCleanup(sessionName, env, stderr, enabled);
+  let deleteCode = 0;
+  let value!: T;
+  try {
+    value = await action();
+  } finally {
+    removeExitCleanup();
+    if (enabled) deleteCode = await deleteTmuxSession(sessionName, env, stderr);
   }
-  if (result.stderr) {
-    stderr(result.stderr);
-  }
-  return result.code;
+  return { value, deleteCode };
 }
 
 async function executeTmuxSendCommands(
@@ -3116,7 +3218,7 @@ function validateCronCliOptions(parsed: ParsedArgs): void {
       parsed.promptFile !== undefined ||
       parsed.model !== undefined ||
       parsed.profile !== undefined ||
-      parsed.fast ||
+      parsed.fast !== undefined ||
       parsed.reasoningEffort !== undefined ||
       parsed.allow !== undefined ||
       parsed.workDir !== undefined ||
@@ -3225,6 +3327,23 @@ function withRunEnvironment(command: BuiltCommand, runId: string | undefined, no
   };
 }
 
+function waitForAsyncMessageOwnership(env: Env, command: BuiltCommand): void {
+  const ownerValue = env.HEADLESS_ASYNC_MESSAGE_OWNER_PID;
+  if (ownerValue === undefined) return;
+  const expectedProcessTreeRootPid = Number(ownerValue);
+  const runId = command.env?.HEADLESS_RUN_ID;
+  const nodeId = command.env?.HEADLESS_RUN_NODE;
+  if (
+    !Number.isSafeInteger(expectedProcessTreeRootPid)
+    || expectedProcessTreeRootPid <= 0
+    || !runId
+    || !nodeId
+  ) {
+    throw new Error("invalid async message ownership context");
+  }
+  waitForNodeStoreLockOwner(nodeLockPath(env, runId, nodeId), process.pid);
+}
+
 async function executeStoredNode(
   node: {
     agent: AgentName;
@@ -3300,7 +3419,7 @@ async function executeStoredNode(
           model: defaults.model,
           profile: node.profile,
           allow,
-          fast: node.fast ?? false,
+          fast: node.fast,
           reasoningEffort: defaults.reasoningEffort,
           timeoutSeconds: config.general.timeoutSeconds,
         },
@@ -3370,11 +3489,19 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
   const inheritedSignalListeners = new Map(
     parentExitSignals().map((signal) => [
       signal,
-      new Set(process.listeners(signal).filter((listener) => !isDockerSessionLockSignalListener(listener))),
+      new Set(
+        process.listeners(signal).filter(
+          (listener) => !isDockerSessionLockSignalListener(listener) && !isRunStoreLockSignalListener(listener),
+        ),
+      ),
     ] as const),
   );
   let registeredRunNode: { runId: string; nodeId: string } | undefined;
   let dockerSessionLock: { release: () => Promise<Error | undefined> } | undefined;
+  let temporaryBillingRoot: string | undefined;
+  let temporaryBillingVolume: string | undefined;
+  let billingVolumeInitialized = false;
+  let billingHomeCompleted = false;
 
   if (argv[0] === "acp-stdio") {
     await runAcpStdioAgent();
@@ -3503,7 +3630,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
       }
     }
     if (
-      parsed.fast &&
+      parsed.fast !== undefined &&
       (parsed.attach || parsed.rename || parsed.send || parsed.check || parsed.list || parsed.showConfig || parsed.dockerCommand || parsed.runCommand)
     ) {
       throw new CliError("--fast can only be used with agent runs or cron add");
@@ -3928,7 +4055,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
         ? (config.general.defaultAgent ?? autoAgentPreference[0])
         : selectDefaultAgent(env, config.general.defaultAgent);
     }
-    if (parsed.fast && parsed.agent !== "claude" && parsed.agent !== "codex") {
+    if (parsed.fast !== undefined && parsed.agent !== "claude" && parsed.agent !== "codex") {
       throw new CliError("--fast is supported only by claude and codex");
     }
     if (parsed.profile !== undefined && parsed.agent !== "codex") {
@@ -3942,6 +4069,9 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
     }
     if (parsed.tmux && parsed.docker) {
       throw new CliError("--docker cannot be used with --tmux");
+    }
+    if (parsed.tmux && parsed.billing !== undefined) {
+      throw new CliError("--billing is supported only for noninteractive invocations; remove --tmux");
     }
     if (parsed.tmux && parsed.modal) {
       throw new CliError("--modal cannot be used with --tmux");
@@ -4054,12 +4184,12 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
     if (parsed.profile !== undefined && existingTmuxSession) {
       throw new CliError("--profile cannot be applied to an existing tmux session");
     }
-    if (parsed.fast && existingTmuxSession) {
+    if (parsed.fast !== undefined && existingTmuxSession) {
       throw new CliError("--fast cannot be applied to an existing tmux session");
     }
     const storedNode = parsed.runId && nodeId ? readRun(env, parsed.runId)?.nodes[nodeId] : undefined;
     const storedFastMode = storedNode?.agent === parsed.agent ? storedNode.fast : undefined;
-    const fast = parsed.fast ?? storedFastMode ?? false;
+    const fast = parsed.fast ?? storedFastMode;
     const storedProfile = storedNode?.agent === parsed.agent ? storedNode.profile : undefined;
     const profile = parsed.profile ?? storedProfile ?? (
       parsed.agent === "codex" && parsed.sessionAlias
@@ -4088,7 +4218,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
           allow: teamDefaults.allow ?? roleDefaultAllow(teamNode.role),
           model: teamDefaults.model,
           profile: teamNode.agent === "codex" ? profile : undefined,
-          fast: fast && (teamNode.agent === "claude" || teamNode.agent === "codex"),
+          fast: teamNode.agent === "claude" || teamNode.agent === "codex" ? fast : undefined,
           reasoningEffort: teamDefaults.reasoningEffort,
           workDir: cwd ?? process.cwd(),
           sessionAlias: teamNode.nodeId,
@@ -4133,6 +4263,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
       { baseInstructionPrompt: configuredDefaults.baseInstructionPrompt },
     );
 
+    const selectedAgent = parsed.agent;
     if (parsed.tmux) {
       const tmuxWaitWorkDir = cwd ?? process.cwd();
       const sessionName = parsed.sessionAlias
@@ -4154,52 +4285,61 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
         const waitSnapshot = existingStrategy
           ? createTmuxWaitSnapshot(parsed.agent, tmuxWaitWorkDir, env, existingStrategy)
           : undefined;
-        const code = await executeTmuxSendCommands(tmuxCommands, env, stderr);
-        if (parsed.runId && parsed.role && nodeId) {
-          if (code === 0) {
-            registerNode(env, {
-              runId: parsed.runId,
-              nodeId,
-              role: parsed.role,
-              agent: parsed.agent,
-              coordination,
-              status: "busy",
-              dependsOn: parsed.dependsOn,
-              planned: true,
-              allow,
-              model: configuredDefaults.model,
-              profile,
-              fast,
-              reasoningEffort: configuredDefaults.reasoningEffort,
-              workDir: cwd ?? process.cwd(),
-              sessionAlias: parsed.sessionAlias ?? nodeId,
-              tmuxSessionName: sessionName,
-            });
-          } else {
-            updateNodeStatus(env, parsed.runId, nodeId, "failed", `tmux command exited with code ${code}`);
-          }
-        }
-        if (code === 0) {
-          if (waitSnapshot) {
-            stderr(`sent: ${tmuxCommands.sessionName}\n`);
-            const finalMessage = await waitForTmuxFinalMessage(
-              parsed.agent,
-              tmuxCommands.sessionName,
-              tmuxWaitWorkDir,
-              env,
-              waitSnapshot,
-              commandTimeoutSeconds,
-            );
+        const { value, deleteCode } = await withTmuxDeletion(
+          tmuxCommands.sessionName,
+          env,
+          stderr,
+          parsed.delete,
+          async () => {
+            const code = await executeTmuxSendCommands(tmuxCommands, env, stderr);
             if (parsed.runId && parsed.role && nodeId) {
-              updateNodeStatus(env, parsed.runId, nodeId, "idle", finalMessage);
+              if (code === 0) {
+                registerNode(env, {
+                  runId: parsed.runId,
+                  nodeId,
+                  role: parsed.role,
+                  agent: selectedAgent,
+                  coordination,
+                  status: "busy",
+                  dependsOn: parsed.dependsOn,
+                  planned: true,
+                  allow,
+                  model: configuredDefaults.model,
+                  profile,
+                  fast,
+                  reasoningEffort: configuredDefaults.reasoningEffort,
+                  workDir: cwd ?? process.cwd(),
+                  sessionAlias: parsed.sessionAlias ?? nodeId,
+                  tmuxSessionName: sessionName,
+                });
+              } else {
+                updateNodeStatus(env, parsed.runId, nodeId, "failed", `tmux command exited with code ${code}`);
+              }
             }
-            const deleteCode = parsed.delete ? await deleteTmuxSession(tmuxCommands.sessionName, env, stderr) : 0;
-            stdout(`${finalMessage}\n`);
-            return deleteCode;
-          }
-          stdout(`sent: ${tmuxCommands.sessionName}\n`);
+            let finalMessage: string | undefined;
+            if (code === 0 && waitSnapshot) {
+              stderr(`sent: ${tmuxCommands.sessionName}\n`);
+              finalMessage = await waitForTmuxFinalMessage(
+                selectedAgent,
+                tmuxCommands.sessionName,
+                tmuxWaitWorkDir,
+                env,
+                waitSnapshot,
+                commandTimeoutSeconds,
+              );
+              if (parsed.runId && parsed.role && nodeId) {
+                updateNodeStatus(env, parsed.runId, nodeId, "idle", finalMessage);
+              }
+            }
+            return { code, finalMessage };
+          },
+        );
+        if (value.finalMessage !== undefined) {
+          stdout(`${value.finalMessage}\n`);
+          return deleteCode;
         }
-        return code;
+        if (value.code === 0) stdout(`sent: ${tmuxCommands.sessionName}\n`);
+        return value.code;
       }
       const tmuxNamePart = parsed.sessionAlias ?? parsed.tmuxName ?? String(process.pid);
       const tmuxSessionName = buildHeadlessTmuxSessionName(parsed.agent, tmuxNamePart);
@@ -4222,7 +4362,12 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
         parsed.agent === "opencode" && parsed.wait
           ? buildInteractiveOpencodeRun(tmuxCommandOptions)
           : buildInteractiveAgentCommand(parsed.agent, tmuxCommandOptions, env);
-      const reasoningWarning = unsupportedReasoningEffortWarning(parsed.agent, configuredDefaults.reasoningEffort, "tmux");
+      const reasoningWarning = unsupportedReasoningEffortWarning(
+        parsed.agent,
+        configuredDefaults.reasoningEffort,
+        "tmux",
+        parsed.wait,
+      );
       if (reasoningWarning) {
         stderr(reasoningWarning);
       }
@@ -4259,86 +4404,104 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
       const waitSnapshot = waitPlan
         ? createTmuxWaitSnapshot(parsed.agent, tmuxWaitWorkDir, env, waitPlan.strategy)
         : undefined;
-      let code: number;
-      try {
-        code = await executeTmuxCommands(tmuxCommands, cwd, env, stderr);
-        if (code === 0 && waitSnapshot?.strategy.kind === "claim") {
-          const claimed = await claimNewTranscriptPath(
-            parsed.agent,
-            tmuxCommands.sessionName,
-            tmuxWaitWorkDir,
-            env,
-            waitSnapshot,
-            commandTimeoutSeconds,
-          );
-          if (claimed) {
-            waitSnapshot.strategy = { kind: "claim", claimed };
+      const { value, deleteCode } = await withTmuxDeletion(
+        tmuxCommands.sessionName,
+        env,
+        stderr,
+        parsed.delete,
+        async () => {
+          let code: number;
+          try {
+            code = await executeTmuxCommands(tmuxCommands, cwd, env, stderr);
+            if (code === 0 && waitSnapshot?.strategy.kind === "claim") {
+              const claimed = await claimNewTranscriptPath(
+                selectedAgent,
+                tmuxCommands.sessionName,
+                tmuxWaitWorkDir,
+                env,
+                waitSnapshot,
+                commandTimeoutSeconds,
+              );
+              if (claimed) waitSnapshot.strategy = { kind: "claim", claimed };
+            }
+          } finally {
+            claimLock?.release();
           }
-        }
-      } finally {
-        claimLock?.release();
-      }
-      const tmuxWaitStrategy = waitSnapshot ? storedTmuxWaitStrategy(waitSnapshot.strategy) : undefined;
-      if (code === 0 && parsed.sessionAlias && (profile || tmuxWaitStrategy) && sessionStorePath(env)) {
-        writeStoredTmuxSession(env, {
-          agent: parsed.agent,
-          alias: parsed.sessionAlias,
-          profile,
-          tmuxWaitStrategy,
-          workDir: cwd,
-        });
-      }
-      if (parsed.runId && parsed.role && nodeId) {
-        if (code === 0) {
-          registerNode(env, {
-            runId: parsed.runId,
-            nodeId,
-            role: parsed.role,
-            agent: parsed.agent,
-            coordination,
-            status: "busy",
-            dependsOn: parsed.dependsOn,
-            planned: true,
-            allow,
-            model: configuredDefaults.model,
-            profile,
-            fast,
-            reasoningEffort: configuredDefaults.reasoningEffort,
-            workDir: cwd ?? process.cwd(),
-            sessionAlias: parsed.sessionAlias ?? parsed.tmuxName ?? nodeId,
-            tmuxSessionName: tmuxCommands.sessionName,
-          });
-        } else {
-          updateNodeStatus(env, parsed.runId, nodeId, "failed", `tmux command exited with code ${code}`);
-        }
-      }
-      if (code === 0) {
-        const sessionLine = `tmux session: ${tmuxCommands.sessionName}\n`;
-        const attachLine = `attach: ${quoteCommand(buildTmuxAttachCommand(tmuxCommands.sessionName).command)}\n`;
-        if (waitSnapshot) {
-          stderr(sessionLine);
-          stderr(attachLine);
-          const finalMessage = await waitForTmuxFinalMessage(
-            parsed.agent,
-            tmuxCommands.sessionName,
-            tmuxWaitWorkDir,
-            env,
-            waitSnapshot,
-            commandTimeoutSeconds,
-          );
+          const tmuxWaitStrategy = waitSnapshot ? storedTmuxWaitStrategy(waitSnapshot.strategy) : undefined;
+          if (code === 0 && parsed.sessionAlias && (profile || tmuxWaitStrategy) && sessionStorePath(env)) {
+            writeStoredTmuxSession(env, {
+              agent: selectedAgent,
+              alias: parsed.sessionAlias,
+              profile,
+              tmuxWaitStrategy,
+              workDir: cwd,
+            });
+          }
           if (parsed.runId && parsed.role && nodeId) {
-            updateNodeStatus(env, parsed.runId, nodeId, "idle", finalMessage);
+            if (code === 0) {
+              registerNode(env, {
+                runId: parsed.runId,
+                nodeId,
+                role: parsed.role,
+                agent: selectedAgent,
+                coordination,
+                status: "busy",
+                dependsOn: parsed.dependsOn,
+                planned: true,
+                allow,
+                model: configuredDefaults.model,
+                profile,
+                fast,
+                reasoningEffort: configuredDefaults.reasoningEffort,
+                workDir: cwd ?? process.cwd(),
+                sessionAlias: parsed.sessionAlias ?? parsed.tmuxName ?? nodeId,
+                tmuxSessionName: tmuxCommands.sessionName,
+              });
+            } else {
+              updateNodeStatus(env, parsed.runId, nodeId, "failed", `tmux command exited with code ${code}`);
+            }
           }
-          const deleteCode = parsed.delete ? await deleteTmuxSession(tmuxCommands.sessionName, env, stderr) : 0;
-          stdout(`${finalMessage}\n`);
-          return deleteCode;
-        }
-        stdout(sessionLine);
-        stdout(attachLine);
+          let finalMessage: string | undefined;
+          if (code === 0 && waitSnapshot) {
+            stderr(`tmux session: ${tmuxCommands.sessionName}\n`);
+            stderr(`attach: ${quoteCommand(buildTmuxAttachCommand(tmuxCommands.sessionName).command)}\n`);
+            finalMessage = await waitForTmuxFinalMessage(
+              selectedAgent,
+              tmuxCommands.sessionName,
+              tmuxWaitWorkDir,
+              env,
+              waitSnapshot,
+              commandTimeoutSeconds,
+            );
+            if (parsed.runId && parsed.role && nodeId) {
+              updateNodeStatus(env, parsed.runId, nodeId, "idle", finalMessage);
+            }
+          }
+          return { code, finalMessage };
+        },
+      );
+      if (value.finalMessage !== undefined) {
+        stdout(`${value.finalMessage}\n`);
+        return deleteCode;
       }
-      return code;
+      if (value.code === 0) {
+        stdout(`tmux session: ${tmuxCommands.sessionName}\n`);
+        stdout(`attach: ${quoteCommand(buildTmuxAttachCommand(tmuxCommands.sessionName).command)}\n`);
+      }
+      return value.code;
     }
 
+    if (parsed.docker && !parsed.printCommand && !commandExists("docker", env)) {
+      throw new CliError("docker not found on PATH");
+    }
+    const billingMode = resolveBillingMode(parsed.agent, parsed.billing, env, config);
+    const billingEnv = { ...env };
+    for (const entry of [...parsed.dockerEnv, ...parsed.modalEnv]) {
+      const split = entry.indexOf("=");
+      if (split > 0) billingEnv[entry.slice(0, split)] = entry.slice(split + 1);
+    }
+    const capacityRetries = resolveCapacityRetries(billingEnv);
+    const billingPreviewOptions = { model: configuredDefaults.model, profile, prompt: composedPrompt, workDir: cwd };
     let sessionAlias = parsed.sessionAlias;
     if (parsed.runId && parsed.role && coordination === "session" && !parsed.sessionAlias) {
       sessionAlias = nodeId;
@@ -4346,8 +4509,15 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
     if (parsed.runId && parsed.role && coordination === "oneshot") {
       sessionAlias = undefined;
     }
-    let dockerSessionHome = parsed.docker && sessionAlias
-      ? dockerSessionHomePath(parsed.agent, sessionAlias, env)
+    const needsRetryHome = parsed.agent === "codex" && capacityRetries > 0;
+    if (parsed.docker && !parsed.printCommand && !sessionAlias && (needsRetryHome || (billingMode === "auto" &&
+        prepareBillingAttempt(parsed.agent, billingPreviewOptions, billingEnv, billingMode).route === "subscription"))) {
+      if (process.platform === "win32") temporaryBillingVolume = `headless-billing-${randomUUID()}`;
+      else temporaryBillingRoot = mkdtempSync(join(tmpdir(), "headless-billing-"));
+    }
+    let dockerSessionHome = temporaryBillingRoot
+      ? join(temporaryBillingRoot, parsed.agent, "home")
+      : parsed.docker && sessionAlias ? dockerSessionHomePath(parsed.agent, sessionAlias, env)
       : undefined;
     if (parsed.docker && sessionAlias && !dockerSessionHome) {
       throw new CliError("HOME is required for --session");
@@ -4371,55 +4541,50 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
       ? { ...env, HOME: dockerSessionHome, [SECURE_SESSION_STORE_ENV]: "1" }
       : env;
     let sessionPlan = buildSessionPlan(parsed.agent, sessionAlias, sessionEnv, parsed.profile);
+    const effectiveProfile = sessionPlan?.profile ?? profile;
+    const billingOptions = { ...billingPreviewOptions, profile: effectiveProfile };
+    const initialBilling = parsed.printCommand
+      ? prepareBillingPreview(parsed.agent, billingOptions, billingEnv, billingMode)
+      : prepareBillingAttempt(parsed.agent, billingOptions, billingEnv, billingMode);
     if (!parsed.printCommand) {
       sessionPlan = await prepareSessionPlan(parsed.agent, sessionPlan, cwd, env, parsed.docker ? "docker" : "local");
     }
     const commandSessionPlan = dockerSessionHome && sessionPlan
       ? { ...sessionPlan, nativeId: dockerSessionNativeId(parsed.agent, sessionPlan.nativeId, dockerSessionHome) }
       : sessionPlan;
-    const effectiveProfile = sessionPlan?.profile ?? profile;
-    let command = withRunEnvironment(buildAgentCommand(
-      parsed.agent,
-      applySessionPlan({
-        prompt: composedPrompt,
-        promptFile: parsed.role || parsed.runId ? undefined : prompt.promptFile,
-        workDir: cwd ?? process.cwd(),
-        model: configuredDefaults.model,
-        profile: effectiveProfile,
-        allow,
-        outputSchemaFile,
-        fast,
-        reasoningEffort: configuredDefaults.reasoningEffort,
-        timeoutSeconds: parsed.modal ? modalTimeoutSeconds : commandTimeoutSeconds,
-      }, commandSessionPlan),
-      env,
-    ), parsed.runId, nodeId);
+    const nativeOptions = applySessionPlan({
+      prompt: composedPrompt,
+      promptFile: parsed.role || parsed.runId ? undefined : prompt.promptFile,
+      workDir: cwd ?? process.cwd(), model: configuredDefaults.model, profile: effectiveProfile,
+      allow, outputSchemaFile, fast, reasoningEffort: configuredDefaults.reasoningEffort,
+      timeoutSeconds: parsed.modal ? modalTimeoutSeconds : commandTimeoutSeconds,
+    }, commandSessionPlan);
+    const buildAttemptCommand = (attemptEnv: Env, options: BuildOptions): BuiltCommand => {
+      let built = withRunEnvironment(buildAgentCommand(parsed.agent!, options, attemptEnv), parsed.runId, nodeId);
+      const masks = Object.fromEntries(Object.entries(attemptEnv).filter(([, value]) => value === undefined));
+      if (Object.keys(masks).length) built = { ...built, env: { ...built.env, ...masks } };
+      if (parsed.docker) {
+        built = buildDockerAgentCommand({
+          agent: parsed.agent!, command: built, dockerArgs: parsed.dockerArgs,
+          dockerEnv: parsed.dockerEnv.filter((entry) => {
+            const name = entry.split("=")[0];
+            return !Object.hasOwn(masks, name) && attemptEnv[name] === billingEnv[name];
+          }),
+          env: attemptEnv, hostUser: detectDockerHostUser(), image: parsed.dockerImage ?? DEFAULT_DOCKER_IMAGE,
+          persistentHome: dockerSessionHome, persistentVolume: temporaryBillingVolume, profile: effectiveProfile,
+          runDirHost: parsed.runId ? runDirectory(env, parsed.runId) : undefined, runId: parsed.runId,
+          sessionBootstrap: parsed.agent === "cursor" && sessionPlan?.mode === "new" && dockerSessionHome ? "initialize-cursor" : undefined,
+          workDir: cwd ?? process.cwd(),
+        });
+      }
+      return built;
+    };
+    let command = buildAttemptCommand(initialBilling.env, nativeOptions);
     const reasoningWarning = unsupportedReasoningEffortWarning(parsed.agent, configuredDefaults.reasoningEffort, "headless");
-    if (reasoningWarning) {
-      stderr(reasoningWarning);
-    }
-    if (parsed.docker) {
-      command = buildDockerAgentCommand({
-        agent: parsed.agent,
-        command,
-        dockerArgs: parsed.dockerArgs,
-        dockerEnv: parsed.dockerEnv,
-        env,
-        hostUser: detectDockerHostUser(),
-        image: parsed.dockerImage ?? DEFAULT_DOCKER_IMAGE,
-        persistentHome: dockerSessionHome,
-        profile: effectiveProfile,
-        runDirHost: parsed.runId ? runDirectory(env, parsed.runId) : undefined,
-        runId: parsed.runId,
-        sessionBootstrap:
-          parsed.agent === "cursor" && sessionPlan?.mode === "new" && dockerSessionHome
-            ? "initialize-cursor"
-            : undefined,
-        workDir: cwd ?? process.cwd(),
-      });
-    }
+    if (reasoningWarning) stderr(reasoningWarning);
 
     if (parsed.printCommand) {
+      billingHomeCompleted = true;
       const printableCommand = parsed.modal
         ? buildModalRunSummary({
             appName: parsed.modalApp ?? DEFAULT_MODAL_APP,
@@ -4435,9 +4600,6 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
         : command;
       stdout(parsed.json ? renderPrintCommandJson(parsed.agent, configuredDefaults, env, printableCommand, effectiveProfile) : `${quoteCommand(printableCommand)}\n`);
       return 0;
-    }
-    if (parsed.docker && !commandExists("docker", env)) {
-      throw new CliError("docker not found on PATH");
     }
 
     const sdkTraceWriter =
@@ -4488,6 +4650,8 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
     statusReporter?.start();
     waitingSpinner?.start();
     let result: ExecuteResult | undefined;
+    let billingResult: BillingRunResult | undefined;
+    const piCompletion = parsed.agent === "pi" ? new PiCompletionObserver() : undefined;
     let antigravityUsageTrace = "";
     let antigravityUsageCapture: AntigravityUsageCapture | undefined;
     if (parsed.agent === "antigravity" && parsed.usage && !parsed.docker && !parsed.modal) {
@@ -4511,60 +4675,112 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
         }
         const commandStdoutLog = runStdoutLogger(env, parsed.runId, nodeId);
         const commandStderr = runStderrLogger(env, parsed.runId, nodeId);
+        const runBilling = async (execute: (attempt: BillingExecutionAttempt) => Promise<ExecuteResult>) => {
+          const retryController = new AbortController();
+          billingResult = await runWithBilling({
+            agent: parsed.agent!, mode: billingMode, env: billingEnv, options: nativeOptions,
+            timeoutSeconds: parsed.modal ? modalTimeoutSeconds : commandTimeoutSeconds,
+            execute,
+            signal: retryController.signal,
+            random: deps.capacityRetryRandom,
+            sleep: async (delayMs, signal) => {
+              const handlers = parentExitSignals().map((signalName) => {
+                const handler = () => retryController.abort(128 + osConstants.signals[signalName]);
+                process.on(signalName, handler);
+                return [signalName, handler] as const;
+              });
+              try {
+                await (deps.capacityRetrySleep ?? waitForCapacityRetry)(delayMs, signal);
+              } finally {
+                for (const [signalName, handler] of handlers) process.off(signalName, handler);
+              }
+            },
+            reportUsage: parsed.usage && (parsed.agent === "claude" || parsed.agent === "codex") ? async (trace, route) => {
+              const context = usageContext(parsed.agent!, configuredDefaults, env, effectiveProfile);
+              if (route === "bedrock") context.provider = "amazon-bedrock";
+              return buildUsageReport(parsed.agent!, trace, context, env);
+            } : undefined,
+            onTransition: (event) => {
+              displayStderr(`headless: billing ${event.from} -> ${event.to} (${event.reason})\n`);
+              const line = `${JSON.stringify(event)}\n`;
+              commandStdoutLog?.(line);
+              if (stdoutHandling !== "capture") commandStdout(line);
+            },
+            onCapacityRetry: (event) => {
+              displayStderr(`headless: model capacity retry ${event.retry} in ${(event.delayMs / 1000).toFixed(1)}s (${event.reason})\n`);
+              const line = `${JSON.stringify(event)}\n`;
+              commandStdoutLog?.(line);
+              if (stdoutHandling !== "capture") commandStdout(line);
+            },
+          });
+          if (billingResult.error) displayStderr(`headless: ${billingResult.error}\n`);
+          return billingResult.result;
+        };
         result = parsed.modal
           ? await executeModalAgent({
-            agent: parsed.agent,
-            appName: parsed.modalApp ?? DEFAULT_MODAL_APP,
-            command,
-            cpu: parsed.modalCpu ?? DEFAULT_MODAL_CPU,
-            env,
-            image: parsed.modalImage ?? DEFAULT_MODAL_IMAGE,
-            imageSecret: parsed.modalImageSecret,
-            includeGit: parsed.modalIncludeGit,
-            memoryMiB: parsed.modalMemoryMiB ?? DEFAULT_MODAL_MEMORY_MIB,
-            modalEnv: parsed.modalEnv,
-            modalSecrets: parsed.modalSecrets,
-            profile: effectiveProfile,
+            agent: parsed.agent, appName: parsed.modalApp ?? DEFAULT_MODAL_APP,
+            command, cpu: parsed.modalCpu ?? DEFAULT_MODAL_CPU, env: billingEnv,
+            image: parsed.modalImage ?? DEFAULT_MODAL_IMAGE, imageSecret: parsed.modalImageSecret,
+            includeGit: parsed.modalIncludeGit, memoryMiB: parsed.modalMemoryMiB ?? DEFAULT_MODAL_MEMORY_MIB,
+            modalEnv: parsed.modalEnv, modalSecrets: parsed.modalSecrets, profile: effectiveProfile,
             maxCapturedStdoutBytes: parsed.sdkFormat ? sdkCaptureLimitBytes : undefined,
-            waitForStdoutDrain:
-              parsed.sdkFormat === "ndjson" ? waitForSdkStdoutDrain : undefined,
+            waitForStdoutDrain: parsed.sdkFormat === "ndjson" ? waitForSdkStdoutDrain : undefined,
             stderr: (text) => {
               commandStderr?.(text);
               const filtered = suppressKnownStderr(parsed.agent as AgentName, text);
-              if (filtered) {
-                displayStderr(filtered);
+              if (filtered) displayStderr(filtered);
+            },
+            stdout: (text) => { commandStdoutLog?.(text); return commandStdout(text); },
+            stdoutHandling, timeoutSeconds: modalTimeoutSeconds, workDir: cwd ?? process.cwd(),
+            invoke: (execute) => runBilling((attempt) => execute(
+              buildAttemptCommand(attempt.env, attempt.options), attempt.env,
+              attempt.timeoutSeconds ?? modalTimeoutSeconds,
+              (text) => {
+                piCompletion?.write(text);
+                attempt.observe(text);
+                if (stdoutHandling === "capture") commandStdoutLog?.(text);
+              },
+            )),
+          })
+          : await runBilling(async (attempt) => {
+            let timeoutSeconds = attempt.timeoutSeconds;
+            if (temporaryBillingVolume && !billingVolumeInitialized) {
+              const started = Date.now();
+              const initialized = await executeCommand(parsed.agent!,
+                buildDockerBillingVolumeInitCommand(temporaryBillingVolume, parsed.dockerImage ?? DEFAULT_DOCKER_IMAGE),
+                cwd, env, displayStderr, { stdout: () => {}, stdoutHandling: "capture",
+                  timeoutSeconds, inheritedSignalListeners });
+              if (initialized.code !== 0) {
+                displayStderr("headless: could not initialize Docker billing volume\n");
+                return initialized;
               }
-            },
-            stdout: (text) => {
-              commandStdoutLog?.(text);
-              return commandStdout(text);
-            },
-            stdoutHandling,
-            timeoutSeconds: modalTimeoutSeconds,
-            workDir: cwd ?? process.cwd(),
-            })
-          : await executeCommand(parsed.agent, command, cwd, env, displayStderr, {
-              stdout: commandStdout,
-              stdoutHandling,
-              stdoutLog: commandStdoutLog,
-              stderr: commandStderr,
-              timeoutSeconds: commandTimeoutSeconds,
-              captureFinalMessageTrace:
-                Boolean(parsed.sdkFormat) ||
-                (parsed.agent === "antigravity" && parsed.json && Boolean(parsed.runId)),
-              captureRelevantTrace:
-                Boolean(parsed.sdkFormat) ||
-                (parsed.json && (parsed.usage || Boolean(parsed.runId) || Boolean(parsed.sessionAlias))),
+              billingVolumeInitialized = true;
+              if (timeoutSeconds !== undefined) {
+                timeoutSeconds -= (Date.now() - started) / 1000;
+                if (timeoutSeconds <= 0) return { code: 124, stdout: "" };
+              }
+            }
+            return executeCommand(
+            parsed.agent!, parsed.agent === "codex" || parsed.agent === "claude"
+              ? buildAttemptCommand(attempt.env, attempt.options) : command,
+            cwd, attempt.env, displayStderr, {
+              stdout: commandStdout, stdoutHandling,
+              stdoutLog: (text) => {
+                piCompletion?.write(text);
+                attempt.observe(text);
+                commandStdoutLog?.(text);
+              }, stderr: commandStderr,
+              timeoutSeconds,
+              captureFinalMessageTrace: Boolean(parsed.sdkFormat) || (parsed.agent === "antigravity" && parsed.json && Boolean(parsed.runId)),
+              captureRelevantTrace: Boolean(parsed.sdkFormat) || parsed.usage || (parsed.json && (Boolean(parsed.runId) || Boolean(parsed.sessionAlias))),
               maxFinalMessageTraceBytes: parsed.sdkFormat ? sdkCaptureLimitBytes : undefined,
-              waitForStdoutDrain:
-                parsed.sdkFormat === "ndjson" ? waitForSdkStdoutDrain : undefined,
-              cleanupBeforeParentSignalExit: antigravityUsageCapture?.cleanup,
-              inheritedSignalListeners,
-            });
-        if (result && parsed.modal && parsed.runId && nodeId && stdoutHandling === "capture") {
-          appendNodeLog(env, parsed.runId, nodeId, "stdout", result.stdout);
-        }
+              waitForStdoutDrain: parsed.sdkFormat === "ndjson" ? waitForSdkStdoutDrain : undefined,
+              cleanupBeforeParentSignalExit: antigravityUsageCapture?.cleanup, inheritedSignalListeners,
+            },
+            );
+          });
       } finally {
+        piCompletion?.end();
         waitingSpinner?.stop();
         antigravityUsageTrace = antigravityUsageCapture?.read() ?? "";
         antigravityUsageCapture?.cleanup();
@@ -4578,15 +4794,27 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
         throw new CliError("agent execution did not produce a result");
       }
       const commandTrace = result.stdout || result.finalMessageTrace || result.usageTrace || "";
+      const piOutcome = piCompletion?.outcome;
+      const piError = piOutcome?.status === "error" ? `pi error: ${piOutcome.error}`
+        : piOutcome?.status === "unknown" && piCompletion?.observedLifecycle
+          ? "pi error: native invocation ended without a successful final completion"
+          : undefined;
+      const piFinalMessage = piOutcome?.status === "success" ? piOutcome.finalMessage : undefined;
+      if (piError && result.code === 0) result = { ...result, code: 1 };
+      billingHomeCompleted = result.code === 0;
       const usageCommandTrace = result.stdout || result.usageTrace || result.finalMessageTrace || "";
       const usageTrace = antigravityUsageTrace
         ? `${usageCommandTrace}\n${antigravityUsageTrace}`
         : usageCommandTrace;
       const capturedNativeSessionId =
-        sdkTraceWriter?.nativeSessionId ||
+        billingResult?.nativeSessionId || sdkTraceWriter?.nativeSessionId ||
         ((parsed.sdkFormat || sessionPlan) &&
           extractNativeSessionId(parsed.agent, result.usageTrace ?? commandTrace)) ||
         undefined;
+      const finalUsage = async () => billingResult?.usage && (parsed.agent === "claude" || parsed.agent === "codex")
+        ? billingResult.usage
+        : buildUsageReport(parsed.agent!, usageTrace, usageContext(parsed.agent!, configuredDefaults, env, effectiveProfile), env);
+      const finalUsageOutput = async () => `${JSON.stringify({ usage: await finalUsage() })}\n`;
       sdkTraceWriter?.flush();
       if (result.code === 0 && sessionPlan) {
         await persistSessionPlan(
@@ -4601,26 +4829,27 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
       }
       if (parsed.runId && parsed.role && nodeId) {
         const finalMessage =
-          extractFinalMessage(parsed.agent, commandTrace) ||
+          piFinalMessage ?? (extractFinalMessage(parsed.agent, commandTrace) ||
           (result.usageTrace && result.usageTrace !== commandTrace
             ? extractFinalMessage(parsed.agent, result.usageTrace)
-            : "");
+            : ""));
         const metrics = extractRunNodeMetrics(
           parsed.agent,
           usageTrace,
           usageContext(parsed.agent, configuredDefaults, env, effectiveProfile),
         );
-        updateNodeStatus(env, parsed.runId, nodeId, result.code === 0 ? "idle" : "failed", finalMessage || undefined, metrics);
-        if (result.code === 0 && parsed.role === "orchestrator" && finalMessage) {
-          completeIdleRunNodes(env, parsed.runId, nodeId, finalMessage);
+        const runMessage = piFinalMessage ?? (finalMessage || undefined);
+        updateNodeStatus(env, parsed.runId, nodeId, result.code === 0 ? "idle" : "failed", runMessage, metrics);
+        if (result.code === 0 && parsed.role === "orchestrator" && (finalMessage || piFinalMessage === "")) {
+          completeIdleRunNodes(env, parsed.runId, nodeId, runMessage);
         }
       }
       if (parsed.sdkFormat) {
         const finalMessage =
-          extractFinalMessage(parsed.agent, commandTrace) ||
-          sdkTraceWriter?.finalMessage;
-        const agentError = extractAgentError(parsed.agent, commandTrace);
-        if (!finalMessage) {
+          piFinalMessage ?? (extractFinalMessage(parsed.agent, commandTrace) ||
+          sdkTraceWriter?.finalMessage);
+        const agentError = piError ?? extractAgentError(parsed.agent, commandTrace);
+        if (piError || (!finalMessage && !(piFinalMessage === "" && result.code === 0))) {
           const exitCode = result.code || 1;
           stdout(
             renderSdkError(
@@ -4645,13 +4874,14 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
             finalMessage,
             nativeSessionId: capturedNativeSessionId,
             ...(parsed.usage
-              ? { usage: await buildUsageReport(parsed.agent, usageTrace, context) }
+              ? { usage: await finalUsage() }
               : {}),
           }, result.code),
         );
         return result.code;
       }
       if (parsed.json) {
+        if (piError) stderr(`headless: ${piError}\n`);
         if (parsed.usage) {
           const stdoutEndsWithNewline = result.stdoutEndsWithNewline ?? result.stdout.endsWith("\n");
           const stdoutReceived = result.stdoutReceived ?? Boolean(result.stdout);
@@ -4659,38 +4889,31 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
             stdout("\n");
           }
           stdout(
-            await buildUsageOutput(
-              parsed.agent,
-              usageTrace,
-              usageContext(parsed.agent, configuredDefaults, env, effectiveProfile),
-            ),
+            await finalUsageOutput(),
           );
         }
         return result.code;
       }
 
-      const finalMessage = extractFinalMessage(parsed.agent, result.stdout);
-      if (finalMessage) {
-        if (parsed.debug) {
+      const finalMessage = piFinalMessage ?? extractFinalMessage(parsed.agent, result.stdout);
+      if (!piError && (finalMessage || piFinalMessage === "")) {
+        if (parsed.debug && finalMessage) {
           if (!result.stdout.endsWith("\n")) {
             stdout("\n");
           }
           stdout(`--- final message ---\n${finalMessage}\n`);
-        } else {
+        } else if (finalMessage) {
           stdout(`${finalMessage}\n`);
         }
         if (parsed.usage) {
           stdout(
-            await buildUsageOutput(
-              parsed.agent,
-              usageTrace,
-              usageContext(parsed.agent, configuredDefaults, env, effectiveProfile),
-            ),
+            await finalUsageOutput(),
           );
         }
         return result.code;
       }
-      const agentError = extractAgentError(parsed.agent, result.stdout);
+      if (piCompletion && parsed.usage) stdout(await finalUsageOutput());
+      const agentError = piError ?? extractAgentError(parsed.agent, result.stdout);
       if (agentError) {
         stderr(`headless: ${agentError}\n`);
         return result.code === 0 ? 1 : result.code;
@@ -4717,6 +4940,11 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
         // Preserve the original CLI error.
       }
     }
+    if (error instanceof BillingError) {
+      if (requestedSdkOutput) stdout(renderSdkError(error.message, error.exitCode, activeSdkCommand));
+      else stderr(`headless: ${error.message}\n`);
+      return error.exitCode;
+    }
     if (error instanceof CliError || error instanceof Error) {
       if (requestedSdkOutput) {
         const message = error instanceof CliError ? error.sdkMessage : "headless command failed";
@@ -4731,6 +4959,18 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
     const releaseError = await dockerSessionLock?.release();
     if (releaseError) {
       stderr(`headless: Docker session lock release failed: ${releaseError.message}\n`);
+    }
+    if (temporaryBillingRoot) {
+      if (billingHomeCompleted && !releaseError) {
+        try { rmSync(temporaryBillingRoot, { recursive: true, force: true }); }
+        catch { stderr(`headless: could not remove temporary billing home: ${temporaryBillingRoot}\n`); }
+      } else {
+        stderr(`headless: retained native session files for recovery: ${temporaryBillingRoot}\n`);
+      }
+    }
+    if (temporaryBillingVolume &&
+        (!billingHomeCompleted || !removeDockerBillingVolume(temporaryBillingVolume, env))) {
+      stderr(`headless: retained native session volume for recovery: ${temporaryBillingVolume}\n`);
     }
   }
 }

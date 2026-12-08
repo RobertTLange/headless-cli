@@ -48,8 +48,6 @@ test("builds tool-free commands for claude and codex", () => {
       "exec",
       "--model",
       "gpt-5.5",
-      "-c",
-      'service_tier="default"',
       "--json",
       "--skip-git-repo-check",
       ...codexNoTools,
@@ -62,8 +60,6 @@ test("builds tool-free commands for claude and codex", () => {
     args: [
       "--model",
       "claude-opus-4-6",
-      "--settings",
-      '{"fastMode":false}',
       "-p",
       "--output-format",
       "stream-json",

@@ -74,8 +74,6 @@ test("builds codex command with the headless default model", () => {
       "exec",
       "--model",
       "gpt-5.5",
-      "-c",
-      'service_tier="default"',
       "--json",
       "--skip-git-repo-check",
       "-",
@@ -98,14 +96,14 @@ test("builds Codex profile commands without overriding the profile model", () =>
   );
   assert.deepEqual(
     buildInteractiveAgentCommand("codex", { prompt: "hello", profile: "research" }, {}).args.slice(0, 4),
-    ["--dangerously-bypass-approvals-and-sandbox", "--profile", "research", "-c"],
+    ["--dangerously-bypass-approvals-and-sandbox", "--profile", "research", "hello"],
   );
 });
 
 test("builds Codex profile commands with explicit model overrides", () => {
   const command = buildAgentCommand("codex", { prompt: "hello", profile: "research", model: "custom" }, {});
 
-  assert.deepEqual(command.args.slice(1, 7), ["--profile", "research", "exec", "--model", "custom", "-c"]);
+  assert.deepEqual(command.args.slice(1, 7), ["--profile", "research", "exec", "--model", "custom", "--json"]);
 });
 
 test("rejects Codex profiles for other agent harnesses", () => {
@@ -288,8 +286,6 @@ test("builds reasoning effort flags for supported agents", () => {
     "--model",
     "gpt-5.5",
     "-c",
-    'service_tier="default"',
-    "-c",
     'model_reasoning_effort="high"',
     "--json",
     "--skip-git-repo-check",
@@ -299,8 +295,6 @@ test("builds reasoning effort flags for supported agents", () => {
   assert.deepEqual(buildAgentCommand("claude", { prompt: "hello", reasoningEffort: "xhigh" }, {}).args, [
     "--model",
     "claude-opus-4-6",
-    "--settings",
-    '{"fastMode":false}',
     "-p",
     "hello",
     "--output-format",
@@ -422,8 +416,6 @@ test("builds prompt-file stdin commands for codex, claude, and gemini", () => {
       "exec",
       "--model",
       "m",
-      "-c",
-      'service_tier="default"',
       "--json",
       "--skip-git-repo-check",
       "-",
@@ -436,8 +428,6 @@ test("builds prompt-file stdin commands for codex, claude, and gemini", () => {
     args: [
       "--model",
       "sonnet",
-      "--settings",
-      '{"fastMode":false}',
       "-p",
       "--output-format",
       "stream-json",
@@ -470,8 +460,6 @@ test("builds claude, cursor, gemini, opencode, and pi prompt commands", () => {
     args: [
       "--model",
       "sonnet",
-      "--settings",
-      '{"fastMode":false}',
       "-p",
       "hello",
       "--output-format",
@@ -624,7 +612,7 @@ test("CLI print-command normalizes Claude model shorthand", async () => {
   });
 
   assert.equal(code, 0);
-  assert.match(stdout.join(""), /^claude --model claude-sonnet-4-5 --settings '\{"fastMode":false\}' -p hello/);
+  assert.match(stdout.join(""), /^claude --model claude-sonnet-4-5 -p hello/);
 });
 
 test("prefers an executable user-local Claude binary", () => {
@@ -728,8 +716,6 @@ test("builds native session commands for supported agents", () => {
     [
       "--model",
       "claude-opus-4-6",
-      "--settings",
-      '{"fastMode":false}',
       "-p",
       "--session-id",
       "11111111-1111-4111-8111-111111111111",
@@ -747,8 +733,6 @@ test("builds native session commands for supported agents", () => {
     "resume",
     "--model",
     "gpt-5.5",
-    "-c",
-    'service_tier="default"',
     "--json",
     "--skip-git-repo-check",
     "thread-1",
@@ -828,12 +812,12 @@ test("CLI passes Antigravity model selection through to agy", async () => {
 test("builds interactive commands for tmux mode", () => {
   assert.deepEqual(buildInteractiveAgentCommand("codex", { prompt: "hello", model: "gpt-next" }, {}), {
     command: "codex",
-    args: ["--dangerously-bypass-approvals-and-sandbox", "--model", "gpt-next", "-c", 'service_tier="default"', "hello"],
+    args: ["--dangerously-bypass-approvals-and-sandbox", "--model", "gpt-next", "hello"],
   });
 
   assert.deepEqual(buildInteractiveAgentCommand("claude", { prompt: "hello", model: "sonnet" }, {}), {
     command: "claude",
-    args: ["--model", "sonnet", "--settings", '{"fastMode":false}', "--dangerously-skip-permissions", "hello"],
+    args: ["--model", "sonnet", "--dangerously-skip-permissions", "hello"],
   });
 
   assert.deepEqual(buildInteractiveAgentCommand("gemini", { prompt: "hello", model: "gemini-model" }, {}), {
@@ -899,8 +883,6 @@ test("builds reasoning effort flags for supported interactive commands", () => {
       "--model",
       "gpt-5.5",
       "-c",
-      'service_tier="default"',
-      "-c",
       'model_reasoning_effort="high"',
       "hello",
     ],
@@ -908,7 +890,7 @@ test("builds reasoning effort flags for supported interactive commands", () => {
 
   assert.deepEqual(buildInteractiveAgentCommand("claude", { prompt: "hello", reasoningEffort: "xhigh" }, {}), {
     command: "claude",
-    args: ["--model", "claude-opus-4-6", "--settings", '{"fastMode":false}', "--effort", "xhigh", "--dangerously-skip-permissions", "hello"],
+    args: ["--model", "claude-opus-4-6", "--effort", "xhigh", "--dangerously-skip-permissions", "hello"],
   });
 
   assert.deepEqual(buildInteractiveAgentCommand("pi", { prompt: "hello", reasoningEffort: "low" }, {}), {
@@ -927,30 +909,37 @@ test("builds reasoning effort flags for supported interactive commands", () => {
   });
 });
 
-test("forwards cursor and pi environment-backed options", () => {
-  assert.deepEqual(
-    buildAgentCommand(
-      "cursor",
-      { prompt: "hello" },
-      { CURSOR_CLI_BIN: "cursor-agent", CURSOR_API_KEY: "key-123" },
-    ),
-    {
-      command: "cursor-agent",
-      args: [
-        "--api-key",
-        "key-123",
-        "-p",
-        "--trust",
-        "--force",
-        "--output-format",
-        "stream-json",
-        "--model",
-        "gpt-5.5-medium",
-        "hello",
-      ],
-    },
+test("keeps Cursor API keys out of child process arguments", () => {
+  const cursorEnv = { CURSOR_CLI_BIN: "cursor-agent", CURSOR_API_KEY: "key-123" };
+  const command = buildAgentCommand(
+    "cursor",
+    { prompt: "hello" },
+    cursorEnv,
   );
+  assert.deepEqual(command, {
+    command: "cursor-agent",
+    args: [
+      "-p",
+      "--trust",
+      "--force",
+      "--output-format",
+      "stream-json",
+      "--model",
+      "gpt-5.5-medium",
+      "hello",
+    ],
+  });
+  assert.doesNotMatch(JSON.stringify(command), /key-123/);
 
+  const interactive = buildInteractiveAgentCommand(
+    "cursor",
+    { prompt: "hello" },
+    cursorEnv,
+  );
+  assert.doesNotMatch(JSON.stringify(interactive), /key-123/);
+});
+
+test("forwards Pi environment-backed options", () => {
   assert.deepEqual(
     buildAgentCommand(
       "pi",
@@ -1143,7 +1132,7 @@ test("CLI applies model and reasoning defaults from ~/.headless/config.toml", as
     assert.equal(claudeCode, 0);
     assert.equal(
       stdout.join(""),
-      "claude --model claude-opus-4-8 --settings '{\"fastMode\":false}' -p hello --output-format stream-json --verbose --dangerously-skip-permissions\n",
+      "claude --model claude-opus-4-8 -p hello --output-format stream-json --verbose --dangerously-skip-permissions\n",
     );
   } finally {
     rmSync(dir, { force: true, recursive: true });
@@ -1383,7 +1372,11 @@ test("CLI waits for timed-out child stdout to drain before appending usage", asy
 
     const stdout: string[] = [];
     const code = await runCli(["codex", "--prompt", "hello", "--json", "--usage", "--timeout", "3"], {
-      env: { ...process.env, PATH: `${binDir}:${process.env.PATH ?? ""}` },
+      env: {
+        ...process.env,
+        HEADLESS_MODELS_DEV_CACHE: "",
+        PATH: `${binDir}:${process.env.PATH ?? ""}`,
+      },
       stdout: (text) => stdout.push(text),
     });
 
@@ -1554,6 +1547,66 @@ test("CLI forwards parent signals to timeout-enabled agents", async () => {
     assert.deepEqual(exit, { code: null, signal: "SIGINT" });
     await waitFor(() => existsSync(signalFile));
     assert.equal(readFileSync(signalFile, "utf8"), "SIGINT");
+  } finally {
+    try {
+      agentPid = Number(readFileSync(agentPidFile, "utf8"));
+      if (Number.isInteger(agentPid) && agentPid > 0 && processIsAlive(agentPid)) process.kill(agentPid, "SIGKILL");
+    } catch {
+      // The wrapper may fail before launching its agent.
+    }
+    rmSync(dir, { force: true, recursive: true });
+  }
+});
+
+test("CLI forwards parent signals for async message workers without a timeout", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "headless-test-"));
+  const agentPidFile = join(dir, "agent.pid");
+  const signalFile = join(dir, "signal.txt");
+  let agentPid: number | undefined;
+  try {
+    const binDir = join(dir, "bin");
+    mkdirSync(binDir);
+    const binary = join(binDir, "codex");
+    writeFileSync(
+      binary,
+      [
+        "#!/usr/bin/env node",
+        "const { writeFileSync } = require('node:fs');",
+        "writeFileSync(process.env.HEADLESS_TEST_AGENT_PID, String(process.pid));",
+        "process.on('SIGTERM', () => {",
+        "  writeFileSync(process.env.HEADLESS_TEST_SIGNAL_FILE, 'SIGTERM');",
+        "  process.exit(143);",
+        "});",
+        "setInterval(() => {}, 1000);",
+        "",
+      ].join("\n"),
+    );
+    chmodSync(binary, 0o755);
+
+    const headless = spawn(
+      process.execPath,
+      ["--import", "tsx", join(repoRoot, "src", "cli.ts"), "codex", "--prompt", "hello", "--json"],
+      {
+        env: {
+          ...process.env,
+          HEADLESS_ASYNC_MESSAGE_WORKER: "1",
+          HEADLESS_TEST_AGENT_PID: agentPidFile,
+          HEADLESS_TEST_SIGNAL_FILE: signalFile,
+          PATH: `${binDir}:${process.env.PATH ?? ""}`,
+        },
+        stdio: "ignore",
+      },
+    );
+    await waitFor(() => existsSync(agentPidFile));
+
+    headless.kill("SIGTERM");
+    const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+      headless.once("exit", (code, signal) => resolve({ code, signal }));
+    });
+
+    assert.deepEqual(exit, { code: null, signal: "SIGTERM" });
+    await waitFor(() => existsSync(signalFile));
+    assert.equal(readFileSync(signalFile, "utf8"), "SIGTERM");
   } finally {
     try {
       agentPid = Number(readFileSync(agentPidFile, "utf8"));
@@ -1778,7 +1831,11 @@ test("CLI --json --usage keeps usage accounting bounded around a large native tr
 
     const stdout: string[] = [];
     const code = await runCli(["codex", "--prompt", "hello", "--json", "--usage"], {
-      env: { ...process.env, PATH: `${binDir}:${process.env.PATH ?? ""}` },
+      env: {
+        ...process.env,
+        HEADLESS_MODELS_DEV_CACHE: "",
+        PATH: `${binDir}:${process.env.PATH ?? ""}`,
+      },
       stdout: (text) => stdout.push(text),
     });
 
@@ -1840,9 +1897,10 @@ test("CLI --json --usage preserves terminal usage from oversized JSON rows", asy
         row: {
           type: "message_end",
           message: {
+            role: "assistant",
             model: "gpt-test",
             provider: "openai",
-            usage: { input: 10, cacheRead: 3, output: 2, cost: { total: 0.15 } },
+            usage: { input: 10, cacheRead: 3, cacheWrite: 0, output: 2, cost: { total: 0.15 } },
           },
         },
         expectedTotalTokens: 15,
@@ -1872,7 +1930,11 @@ test("CLI --json --usage preserves terminal usage from oversized JSON rows", asy
 
         const stdout: string[] = [];
         const code = await runCli([testCase.agent, "--prompt", "hello", "--json", "--usage"], {
-          env: { ...process.env, PATH: `${binDir}:${process.env.PATH ?? ""}` },
+          env: {
+            ...process.env,
+            HEADLESS_MODELS_DEV_CACHE: "",
+            PATH: `${binDir}:${process.env.PATH ?? ""}`,
+          },
           stdout: (text) => stdout.push(text),
         });
 
@@ -2783,7 +2845,7 @@ test("CLI --docker print-command wraps the selected agent command", async () => 
     assert.match(output, new RegExp(`--workdir ${quoteCommand({ command: realpathSync(projectDir), args: [] })}`));
     assert.match(output, /--env EXTRA_TOKEN=value --env HOME=\/headless-home --network=host custom\/headless:dev sh -lc/);
     assert.match(output, /headless-agent codex --dangerously-bypass-approvals-and-sandbox --profile research/);
-    assert.match(output, /exec -c 'service_tier="default"' -c 'model_reasoning_effort="high"' --json --skip-git-repo-check -/);
+    assert.match(output, /exec -c 'model_reasoning_effort="high"' --json --skip-git-repo-check -/);
   } finally {
     rmSync(dir, { force: true, recursive: true });
   }
@@ -2913,7 +2975,7 @@ test("CLI --modal print-command wraps the selected agent command", async () => {
     assert.match(output, /^printf %s hello \| modal-sandbox run --app headless-dev --image custom\/headless:modal /);
     assert.match(output, /--cpu 4 --memory 8192 --timeout 900 /);
     assert.match(output, /--image-secret ghcr --secret provider-secret -- codex --dangerously-bypass-approvals-and-sandbox --profile research/);
-    assert.match(output, /exec -c 'service_tier="default"' -c 'model_reasoning_effort="high"' --json --skip-git-repo-check -/);
+    assert.match(output, /exec -c 'model_reasoning_effort="high"' --json --skip-git-repo-check -/);
   } finally {
     rmSync(dir, { force: true, recursive: true });
   }
@@ -3067,11 +3129,11 @@ test("CLI --docker executes through docker and preserves stdin prompt", async ()
     assert.equal(capture.args[0], "run");
     assert.ok(capture.args.includes("ghcr.io/roberttlange/headless:latest"));
     assert.deepEqual(capture.args.slice(-8), [
+      "codex",
+      "--dangerously-bypass-approvals-and-sandbox",
       "exec",
       "--model",
       "gpt-5.5",
-      "-c",
-      'service_tier="default"',
       "--json",
       "--skip-git-repo-check",
       "-",
@@ -3669,7 +3731,9 @@ test("CLI Claude execution prefers OAuth over inherited Anthropic API key", asyn
 
 test("CLI --usage prints final message and normalized usage JSON", async () => {
   const dir = mkdtempSync(join(tmpdir(), "headless-test-"));
+  const pricingCache = join(dir, ".headless", "cache", "models-dev-pricing.json");
   const originalFetch = globalThis.fetch;
+  let fetchCount = 0;
   try {
     const binDir = join(dir, "bin");
     await import("node:fs/promises").then(async ({ chmod, mkdir, writeFile }) => {
@@ -3686,8 +3750,9 @@ test("CLI --usage prints final message and normalized usage JSON", async () => {
       );
       await chmod(binary, 0o755);
     });
-    globalThis.fetch = async () =>
-      new Response(
+    globalThis.fetch = async () => {
+      fetchCount += 1;
+      return new Response(
         JSON.stringify({
           openai: {
             models: {
@@ -3702,17 +3767,34 @@ test("CLI --usage prints final message and normalized usage JSON", async () => {
           },
         }),
       );
+    };
 
     const stdout: string[] = [];
+    const env = {
+      ...process.env,
+      HEADLESS_MODELS_DEV_CACHE: undefined,
+      HOME: dir,
+      PATH: `${binDir}:${process.env.PATH ?? ""}`,
+    };
     const code = await runCli(["codex", "--model", "gpt-5", "--prompt", "hello", "--usage"], {
-      env: { ...process.env, PATH: `${binDir}:${process.env.PATH ?? ""}` },
+      env,
       stdout: (text) => stdout.push(text),
+    });
+    const secondCode = await runCli(["codex", "--model", "gpt-5", "--prompt", "hello", "--usage"], {
+      env,
+      stdout: () => undefined,
     });
 
     assert.equal(code, 0);
+    assert.equal(secondCode, 0);
+    assert.equal(fetchCount, 1);
     const lines = stdout.join("").trim().split("\n");
     assert.equal(lines[0], "final answer");
-    assert.deepEqual(JSON.parse(lines[1]), {
+    const report = JSON.parse(lines[1]);
+    const { billing, ...usage } = report.usage;
+    assert.equal(billing.attempts.length, 1);
+    assert.deepEqual(billing.attempts[0].usage, usage);
+    assert.deepEqual({ usage }, {
       usage: {
         agent: "codex",
         provider: "openai",
@@ -3736,6 +3818,7 @@ test("CLI --usage prints final message and normalized usage JSON", async () => {
         pricingStatus: "priced",
       },
     });
+    assert.equal(JSON.parse(readFileSync(pricingCache, "utf8")).version, 1);
   } finally {
     globalThis.fetch = originalFetch;
     rmSync(dir, { force: true, recursive: true });
@@ -3770,7 +3853,11 @@ test("CLI --usage does not attribute or price a Codex profile as OpenAI", async 
     const code = await runCli(
       ["codex", "--profile", "fugu", "--model", "gpt-5", "--prompt", "hello", "--usage"],
       {
-        env: { ...process.env, PATH: `${binDir}:${process.env.PATH ?? ""}` },
+        env: {
+          ...process.env,
+          HEADLESS_MODELS_DEV_CACHE: "",
+          PATH: `${binDir}:${process.env.PATH ?? ""}`,
+        },
         stdout: (text) => stdout.push(text),
       },
     );
@@ -3824,7 +3911,11 @@ test("CLI --json --usage streams raw trace and appends usage without requiring a
     const stdout: string[] = [];
     let completed = false;
     const result = runCli(["codex", "--model", "gpt-5", "--prompt", "hello", "--json", "--usage"], {
-      env: { ...process.env, PATH: `${binDir}:${process.env.PATH ?? ""}` },
+      env: {
+        ...process.env,
+        HEADLESS_MODELS_DEV_CACHE: "",
+        PATH: `${binDir}:${process.env.PATH ?? ""}`,
+      },
       stdout: (text) => stdout.push(text),
     }).finally(() => {
       completed = true;
@@ -3873,7 +3964,11 @@ test("CLI --json --usage appends partial usage and preserves a nonzero agent sta
 
     const stdout: string[] = [];
     const code = await runCli(["codex", "--prompt", "hello", "--json", "--usage"], {
-      env: { ...process.env, PATH: `${binDir}:${process.env.PATH ?? ""}` },
+      env: {
+        ...process.env,
+        HEADLESS_MODELS_DEV_CACHE: "",
+        PATH: `${binDir}:${process.env.PATH ?? ""}`,
+      },
       stdout: (text) => stdout.push(text),
     });
 
@@ -4318,7 +4413,12 @@ test("CLI --usage prices Codex hard default model", async () => {
 
     const stdout: string[] = [];
     const code = await runCli(["codex", "--prompt", "hello", "--usage"], {
-      env: { ...process.env, CODEX_HOME: codexHome, PATH: `${binDir}:${process.env.PATH ?? ""}` },
+      env: {
+        ...process.env,
+        CODEX_HOME: codexHome,
+        HEADLESS_MODELS_DEV_CACHE: "",
+        PATH: `${binDir}:${process.env.PATH ?? ""}`,
+      },
       stdout: (text) => stdout.push(text),
     });
 
@@ -4379,7 +4479,11 @@ test("CLI --usage reports Cursor reasoning model variant", async () => {
     const code = await runCli(
       ["cursor", "--prompt", "hello", "--model", "gpt-5.5", "--reasoning-effort", "xhigh", "--usage"],
       {
-        env: { ...process.env, PATH: `${binDir}:${process.env.PATH ?? ""}` },
+        env: {
+          ...process.env,
+          HEADLESS_MODELS_DEV_CACHE: "",
+          PATH: `${binDir}:${process.env.PATH ?? ""}`,
+        },
         stdout: (text) => stdout.push(text),
       },
     );
@@ -4425,7 +4529,11 @@ test("CLI --usage splits Pi provider/model specs", async () => {
 
     const stdout: string[] = [];
     const code = await runCli(["pi", "--model", "openai-codex/gpt-5.4", "--prompt", "hello", "--usage"], {
-      env: { ...process.env, PATH: `${binDir}:${process.env.PATH ?? ""}` },
+      env: {
+        ...process.env,
+        HEADLESS_MODELS_DEV_CACHE: "",
+        PATH: `${binDir}:${process.env.PATH ?? ""}`,
+      },
       stdout: (text) => stdout.push(text),
     });
 
@@ -4439,7 +4547,7 @@ test("CLI --usage splits Pi provider/model specs", async () => {
   }
 });
 
-test("CLI --usage reports OpenCode hard default model", async () => {
+test("CLI --usage reports OpenCode hard default model and sums completed steps", async () => {
   const dir = mkdtempSync(join(tmpdir(), "headless-test-"));
   try {
     const binDir = join(dir, "bin");
@@ -4452,6 +4560,7 @@ test("CLI --usage reports OpenCode hard default model", async () => {
           "#!/usr/bin/env node",
           "console.log(JSON.stringify({ role: 'assistant', parts: [{ type: 'text', text: 'final answer' }] }));",
           "console.log(JSON.stringify({ type: 'step_finish', part: { tokens: { input: 100, output: 10, reasoning: 5, cache: { read: 0, write: 0 } }, cost: 0.5 } }));",
+          "console.log(JSON.stringify({ type: 'step_finish', part: { tokens: { input: 200, output: 20, reasoning: 10, cache: { read: 30, write: 4 } }, cost: 1 } }));",
           "",
         ].join("\n"),
       );
@@ -4470,6 +4579,9 @@ test("CLI --usage reports OpenCode hard default model", async () => {
     assert.equal(usage.model, "gpt-5.4");
     assert.equal(usage.pricingStatus, "native");
     assert.equal(usage.costBasis, "native-reported");
+    assert.equal(usage.cost.total, 1.5);
+    assert.equal(usage.inputTokens, 300);
+    assert.equal(usage.totalTokens, 379);
   } finally {
     rmSync(dir, { force: true, recursive: true });
   }
@@ -4572,7 +4684,7 @@ test("CLI --tmux launches an interactive tmux session and sends the prompt", asy
         sessionName,
         "-c",
         dir,
-        "codex --dangerously-bypass-approvals-and-sandbox --model gpt-next -c 'service_tier=\"default\"' 'hello world'",
+        "codex --dangerously-bypass-approvals-and-sandbox --model gpt-next 'hello world'",
       ],
     ]);
     assert.match(sessionName, /^headless-codex-\d+$/);
@@ -4887,6 +4999,251 @@ test("CLI --tmux --wait --delete kills the tmux session after final output", asy
   } finally {
     rmSync(dir, { force: true, recursive: true });
   }
+});
+
+test("CLI --tmux --wait --delete kills the tmux session after claim timeout", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "headless-test-"));
+  try {
+    const home = join(dir, "home");
+    const binDir = join(dir, "bin");
+    const workDir = join(dir, "work");
+    const captureFile = join(dir, "tmux.jsonl");
+    mkdirSync(home, { recursive: true });
+    mkdirSync(workDir, { recursive: true });
+    await import("node:fs/promises").then(async ({ chmod, mkdir, writeFile }) => {
+      await mkdir(binDir);
+      const tmux = join(binDir, "tmux");
+      await writeFile(
+        tmux,
+        [
+          "#!/usr/bin/env node",
+          "const fs = require('node:fs');",
+          "const args = process.argv.slice(2);",
+          "fs.appendFileSync(process.env.HEADLESS_TMUX_CAPTURE, JSON.stringify(args) + '\\n');",
+          "if (args[0] === 'has-session') process.exit(0);",
+          "",
+        ].join("\n"),
+      );
+      await chmod(tmux, 0o755);
+    });
+
+    const code = await runCli(
+      ["codex", "--prompt", "hello", "--work-dir", workDir, "--tmux", "--wait", "--delete", "--timeout", "1"],
+      {
+        env: {
+          ...process.env,
+          HEADLESS_TMUX_CAPTURE: captureFile,
+          HEADLESS_TMUX_WAIT_INTERVAL_MS: "10",
+          HOME: home,
+          PATH: `${binDir}:${process.env.PATH ?? ""}`,
+        },
+      },
+    );
+    assert.equal(code, 2);
+
+    const calls = readFileSync(captureFile, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    const sessionName = calls[0][3];
+    assert.deepEqual(calls.at(-1), ["kill-session", "-t", sessionName]);
+  } finally {
+    rmSync(dir, { force: true, recursive: true });
+  }
+});
+
+test("CLI --tmux --delete kills a partially launched session", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "headless-test-"));
+  try {
+    const binDir = join(dir, "bin");
+    const workDir = join(dir, "work");
+    const captureFile = join(dir, "tmux.jsonl");
+    mkdirSync(binDir);
+    mkdirSync(workDir);
+    const tmux = join(binDir, "tmux");
+    writeFileSync(
+      tmux,
+      [
+        "#!/usr/bin/env node",
+        "const fs = require('node:fs');",
+        "const args = process.argv.slice(2);",
+        "fs.appendFileSync(process.env.HEADLESS_TMUX_CAPTURE, JSON.stringify(args) + '\\n');",
+        "if (args[0] === 'set-buffer') process.exit(7);",
+        "",
+      ].join("\n"),
+    );
+    chmodSync(tmux, 0o755);
+
+    const code = await runCli(["antigravity", "--prompt", "hello", "--work-dir", workDir, "--tmux", "--wait", "--delete"], {
+      env: {
+        ...process.env,
+        HEADLESS_TMUX_CAPTURE: captureFile,
+        HEADLESS_TMUX_ANTIGRAVITY_PASTE_DELAY_MS: "0",
+        HEADLESS_TMUX_ANTIGRAVITY_SUBMIT_DELAY_MS: "0",
+        HEADLESS_TMUX_ANTIGRAVITY_WAKE_DELAY_MS: "0",
+        PATH: `${binDir}:${process.env.PATH ?? ""}`,
+      },
+    });
+
+    const calls = readFileSync(captureFile, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    assert.equal(code, 7);
+    assert.deepEqual(calls.at(-1), ["kill-session", "-t", calls[0][3]]);
+  } finally {
+    rmSync(dir, { force: true, recursive: true });
+  }
+});
+
+test("CLI --tmux --delete bounds cleanup of a stuck tmux server", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "headless-test-"));
+  try {
+    const home = join(dir, "home");
+    const binDir = join(dir, "bin");
+    const workDir = join(dir, "work");
+    const captureFile = join(dir, "tmux.jsonl");
+    mkdirSync(home);
+    mkdirSync(binDir);
+    mkdirSync(workDir);
+    const tmux = join(binDir, "tmux");
+    writeFileSync(
+      tmux,
+      [
+        "#!/usr/bin/env node",
+        "const fs = require('node:fs');",
+        "const args = process.argv.slice(2);",
+        "fs.appendFileSync(process.env.HEADLESS_TMUX_CAPTURE, JSON.stringify(args) + '\\n');",
+        "if (args[0] === 'kill-session') setTimeout(() => {}, 600_000);",
+        "",
+      ].join("\n"),
+    );
+    chmodSync(tmux, 0o755);
+
+    const started = Date.now();
+    const code = await runCli(
+      ["codex", "--prompt", "hello", "--work-dir", workDir, "--tmux", "--wait", "--delete", "--timeout", "1"],
+      {
+      env: {
+        ...process.env,
+        HEADLESS_TMUX_CAPTURE: captureFile,
+        HEADLESS_TMUX_WAIT_FORCE_MARKER: "1",
+        HEADLESS_TMUX_WAIT_INTERVAL_MS: "10",
+        HOME: home,
+        CODEX_HOME: join(home, ".codex"),
+        PATH: `${binDir}:${process.env.PATH ?? ""}`,
+      },
+      },
+    );
+
+    assert.equal(code, 2);
+    assert.ok(Date.now() - started < 10_000);
+    const calls = readFileSync(captureFile, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    assert.deepEqual(calls.at(-1), ["kill-session", "-t", calls[0][3]]);
+  } finally {
+    rmSync(dir, { force: true, recursive: true });
+  }
+});
+
+async function verifyTmuxSignalCleanup(signalWhen: "launched" | "probe-started"): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), "headless-test-"));
+  let child: ReturnType<typeof spawn> | undefined;
+  try {
+    const home = join(dir, "home");
+    const binDir = join(dir, "bin");
+    const workDir = join(dir, "work");
+    const captureFile = join(dir, "tmux.jsonl");
+    const sessionFile = join(dir, "session");
+    const probeReadyFile = join(dir, "probe-ready");
+    const probeDrainedFile = join(dir, "probe-drained");
+    mkdirSync(home);
+    mkdirSync(binDir);
+    mkdirSync(workDir);
+    const tmux = join(binDir, "tmux");
+    writeFileSync(
+      tmux,
+      [
+        "#!/usr/bin/env node",
+        "const fs = require('node:fs');",
+        "const args = process.argv.slice(2);",
+        "const session = process.env.HEADLESS_TMUX_SESSION_FILE;",
+        "if (args[0] === 'new-session') fs.writeFileSync(session, args[3]);",
+        "if (args[0] === 'has-session' && process.env.HEADLESS_TMUX_PROBE_READY) {",
+        "  fs.writeFileSync(process.env.HEADLESS_TMUX_PROBE_READY, 'ready');",
+        "  const deadline = Date.now() + 5000;",
+        "  while (fs.existsSync(session) && Date.now() < deadline) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);",
+        "}",
+        "fs.appendFileSync(process.env.HEADLESS_TMUX_CAPTURE, JSON.stringify(args) + '\\n');",
+        "if (args[0] === 'kill-session' && fs.readFileSync(session, 'utf8') === args[2]) fs.unlinkSync(session);",
+        "if (args[0] === 'has-session') {",
+        "  if (process.env.HEADLESS_TMUX_PROBE_DRAINED) fs.writeFileSync(process.env.HEADLESS_TMUX_PROBE_DRAINED, 'drained');",
+        "  process.exit(fs.existsSync(session) ? 0 : 1);",
+        "}",
+        "",
+      ].join("\n"),
+    );
+    chmodSync(tmux, 0o755);
+
+    child = spawn(
+      process.execPath,
+      [
+        "--import",
+        "tsx",
+        join(repoRoot, "src", "cli.ts"),
+        "codex",
+        "--prompt",
+        "hello",
+        "--work-dir",
+        workDir,
+        "--tmux",
+        "--wait",
+        "--delete",
+        "--timeout",
+        "30",
+      ],
+      {
+        env: {
+          ...process.env,
+          HEADLESS_TMUX_CAPTURE: captureFile,
+          HEADLESS_TMUX_SESSION_FILE: sessionFile,
+          ...(signalWhen === "probe-started" ? {
+            HEADLESS_TMUX_PROBE_READY: probeReadyFile,
+            HEADLESS_TMUX_PROBE_DRAINED: probeDrainedFile,
+          } : {}),
+          HEADLESS_TMUX_WAIT_INTERVAL_MS: "10",
+          HOME: home,
+          PATH: `${binDir}:${process.env.PATH ?? ""}`,
+        },
+        stdio: "ignore",
+      },
+    );
+    const completion = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+      child!.on("close", (code, signal) => resolve({ code, signal }));
+    });
+    await waitFor(() => signalWhen === "probe-started"
+      ? existsSync(probeReadyFile)
+      : existsSync(captureFile) && readFileSync(captureFile, "utf8").includes("new-session"));
+    child.kill("SIGTERM");
+    const result = await completion;
+
+    assert.equal(result.signal, "SIGTERM");
+    if (signalWhen === "probe-started") await waitFor(() => existsSync(probeDrainedFile));
+    const calls = readFileSync(captureFile, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    assert.deepEqual(calls.filter((call) => call[0] === "kill-session"), [["kill-session", "-t", calls[0][3]]]);
+    assert.equal(existsSync(sessionFile), false);
+    if (signalWhen === "probe-started") {
+      assert.deepEqual(calls.at(-1), ["has-session", "-t", calls[0][3]]);
+    }
+  } finally {
+    if (child && child.exitCode === null && child.signalCode === null) {
+      const completion = new Promise((resolve) => child!.once("close", resolve));
+      child.kill("SIGKILL");
+      await completion;
+    }
+    rmSync(dir, { force: true, recursive: true });
+  }
+}
+
+test("CLI --tmux --wait --delete kills its named session on SIGTERM", async () => {
+  await verifyTmuxSignalCleanup("launched");
+});
+
+test("CLI --tmux --wait --delete permits an in-flight probe to finish after SIGTERM cleanup", async () => {
+  await verifyTmuxSignalCleanup("probe-started");
 });
 
 test("CLI --tmux --wait pins the Claude session id instead of injecting a marker", async () => {
@@ -5738,8 +6095,6 @@ test("CLI --tmux preserves multiline prompt-file text through the tmux shell com
       "--dangerously-bypass-approvals-and-sandbox",
       "--model",
       "gpt-next",
-      "-c",
-      'service_tier="default"',
       "line one\nline two",
     ]);
   } finally {
