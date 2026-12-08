@@ -19,6 +19,8 @@ export interface BuildOptions {
   allow?: AllowMode;
   // JSON Schema file for the final message; resolved to an absolute path by the CLI.
   outputSchemaFile?: string;
+  // Pre-validated compact JSON Schema text (avoids double-reading the file for Claude).
+  outputSchemaJson?: string;
   fast?: boolean;
   reasoningEffort?: ReasoningEffort;
   timeoutSeconds?: number;

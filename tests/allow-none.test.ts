@@ -8,6 +8,7 @@ import {
   assertClaudeToolFreeVersion,
   buildAgentCommand,
   buildInteractiveAgentCommand,
+  MAX_OUTPUT_SCHEMA_BYTES,
   parseClaudeVersion,
 } from "../src/agents.ts";
 import { runCli } from "../src/cli.ts";
@@ -188,14 +189,26 @@ test("passes the output schema inline to claude and as a file to codex", () => {
   );
 });
 
-test("rejects output schema files that are not a JSON object", () => {
-  const build = (path: string) => () => buildAgentCommand("claude", { prompt: "hello", outputSchemaFile: path }, {});
-  assert.throws(build(schemaFile("text.json", "not json")), /is not valid JSON/);
-  assert.throws(build(schemaFile("array.json", "[1]")), /must hold a JSON object/);
-  assert.throws(
-    () => buildAgentCommand("claude", { prompt: "hello", outputSchemaFile: "/nonexistent/schema.json" }, {}),
-    /cannot be read/,
-  );
+test("rejects invalid, non-regular, or oversized output schema files for both claude and codex", async () => {
+  const invalidJson = schemaFile("text.json", "not json");
+  const arrayJson = schemaFile("array.json", "[1]");
+  const hugeJson = schemaFile("huge.json", JSON.stringify({ type: "object", description: "x".repeat(MAX_OUTPUT_SCHEMA_BYTES) }));
+  for (const agent of ["claude", "codex"] as const) {
+    const build = (path: string) => () => buildAgentCommand(agent, { prompt: "hello", outputSchemaFile: path }, {});
+    assert.throws(build(invalidJson), /is not valid JSON/);
+    assert.throws(build(arrayJson), /must hold a JSON object/);
+    assert.throws(build(schemaDir), /must be a regular file/);
+    assert.throws(build(hugeJson), /exceeds \d+-byte limit/);
+    assert.throws(build("/nonexistent/schema.json"), /cannot be read/);
+  }
+
+  // SDK errors stay actionable while redacting local filesystem paths.
+  const sdkBad = await cli(["claude", "--output-schema", invalidJson, "--prompt", "hello", "--sdk-format", "json"]);
+  assert.equal(sdkBad.code, 2);
+  const envelope = JSON.parse(sdkBad.stdout) as { type: string; error: { message: string } };
+  assert.equal(envelope.type, "error");
+  assert.equal(envelope.error.message, "--output-schema file is not valid JSON");
+  assert.ok(!sdkBad.stdout.includes(schemaDir));
 });
 
 test("CLI print-command includes tool-free and output schema flags", async () => {

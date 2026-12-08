@@ -36,6 +36,7 @@ import {
   getAgentHarness,
   isAgentName,
   listAgents,
+  OutputSchemaError,
   readOutputSchema,
   supportsAllowNone,
   supportsOutputSchema,
@@ -1524,6 +1525,7 @@ function applySessionPlan(commandOptions: {
   profile?: string;
   allow?: AllowMode;
   outputSchemaFile?: string;
+  outputSchemaJson?: string;
   fast?: boolean;
   reasoningEffort?: ReasoningEffort;
   timeoutSeconds?: number;
@@ -3280,7 +3282,7 @@ function validateAllowNone(parsed: ParsedArgs, allow: AllowMode | undefined, pro
 }
 
 // The schema file lives on this machine, so it is limited to local one-shot runs of agents with native support.
-function resolveOutputSchemaFile(parsed: ParsedArgs): string | undefined {
+function resolveOutputSchema(parsed: ParsedArgs): { file: string; json: string } | undefined {
   if (parsed.outputSchema === undefined) {
     return undefined;
   }
@@ -3291,13 +3293,16 @@ function resolveOutputSchemaFile(parsed: ParsedArgs): string | undefined {
   if (parsed.docker || parsed.modal) {
     throw new CliError("--output-schema cannot be used with --docker or --modal");
   }
-  const path = resolve(parsed.outputSchema);
+  const file = resolve(parsed.outputSchema);
   try {
-    readOutputSchema(path);
+    const json = readOutputSchema(file);
+    return { file, json };
   } catch (error) {
+    if (error instanceof OutputSchemaError) {
+      throw new CliError(error.message, error.safeMessage);
+    }
     throw toCliError(error);
   }
-  return path;
 }
 
 function validateCronAddCliOptions(parsed: ParsedArgs): void {
@@ -4214,7 +4219,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
       throw new CliError("--role orchestrator with --run cannot use --allow read-only; it must be able to launch child nodes and update run state");
     }
     validateAllowNone(parsed, allow, profile);
-    const outputSchemaFile = resolveOutputSchemaFile(parsed);
+    const outputSchema = resolveOutputSchema(parsed);
     const team = parsed.teamSpecs.length > 0 ? expandTeamSpecs(parsed.agent, parsed.teamSpecs) : [];
     if (!parsed.printCommand && parsed.runId && parsed.role && nodeId) {
       for (const teamNode of team) {
@@ -4568,7 +4573,10 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
       prompt: composedPrompt,
       promptFile: parsed.role || parsed.runId ? undefined : prompt.promptFile,
       workDir: cwd ?? process.cwd(), model: configuredDefaults.model, profile: effectiveProfile,
-      allow, outputSchemaFile, fast, reasoningEffort: configuredDefaults.reasoningEffort,
+      allow,
+      outputSchemaFile: outputSchema?.file,
+      outputSchemaJson: outputSchema?.json,
+      fast, reasoningEffort: configuredDefaults.reasoningEffort,
       timeoutSeconds: parsed.modal ? modalTimeoutSeconds : commandTimeoutSeconds,
     }, commandSessionPlan);
     const buildAttemptCommand = (attemptEnv: Env, options: BuildOptions): BuiltCommand => {

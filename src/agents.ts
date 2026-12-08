@@ -10,7 +10,7 @@ import type {
   WaitTier,
 } from "./types.js";
 import { execFileSync } from "node:child_process";
-import { accessSync, constants, readFileSync } from "node:fs";
+import { accessSync, closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { commandFromCustom, resolveAcpCommand } from "./acp.js";
 import { BUILTIN_AGENT_DEFAULTS } from "./config.js";
@@ -337,28 +337,83 @@ function claudeEnv(env: Env): Env | undefined {
   return env.ANTHROPIC_API_KEY !== undefined && claudeOauthExists(env) ? { ANTHROPIC_API_KEY: undefined } : undefined;
 }
 
+export const MAX_OUTPUT_SCHEMA_BYTES = 100 * 1024;
+
+export class OutputSchemaError extends Error {
+  constructor(
+    readonly safeMessage: string,
+    path: string,
+  ) {
+    super(`${safeMessage}: ${path}`);
+    this.name = "OutputSchemaError";
+  }
+}
+
 // Claude takes the schema inline; Codex takes the file path.
-function withClaudeOutputSchema(args: string[], outputSchemaFile: string | undefined): string[] {
-  return outputSchemaFile ? [...args, "--json-schema", readOutputSchema(outputSchemaFile)] : args;
+function withClaudeOutputSchema(
+  args: string[],
+  options: Pick<BuildOptions, "outputSchemaFile" | "outputSchemaJson">,
+): string[] {
+  const schemaJson =
+    options.outputSchemaJson ?? (options.outputSchemaFile ? readOutputSchema(options.outputSchemaFile) : undefined);
+  return schemaJson !== undefined ? [...args, "--json-schema", schemaJson] : args;
+}
+
+function readBoundedRegularFile(path: string, maxBytes: number): string {
+  const openFlags = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0);
+  let fd: number;
+  try {
+    fd = openSync(path, openFlags);
+  } catch {
+    throw new OutputSchemaError("--output-schema file cannot be read", path);
+  }
+  try {
+    const stats = fstatSync(fd);
+    if (!stats.isFile()) {
+      throw new OutputSchemaError("--output-schema file must be a regular file", path);
+    }
+    if (stats.size > maxBytes) {
+      throw new OutputSchemaError(`--output-schema file exceeds ${maxBytes}-byte limit`, path);
+    }
+    const chunks: Buffer[] = [];
+    const scratch = Buffer.allocUnsafe(Math.min(16 * 1024, maxBytes + 1));
+    let total = 0;
+    while (true) {
+      let bytesRead: number;
+      try {
+        bytesRead = readSync(fd, scratch, 0, Math.min(scratch.length, maxBytes + 1 - total), null);
+      } catch {
+        throw new OutputSchemaError("--output-schema file cannot be read", path);
+      }
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > maxBytes) {
+        throw new OutputSchemaError(`--output-schema file exceeds ${maxBytes}-byte limit`, path);
+      }
+      chunks.push(Buffer.from(scratch.subarray(0, bytesRead)));
+    }
+    return Buffer.concat(chunks, total).toString("utf8");
+  } finally {
+    closeSync(fd);
+  }
 }
 
 export function readOutputSchema(path: string): string {
-  let text: string;
-  try {
-    text = readFileSync(path, "utf8");
-  } catch {
-    throw new Error(`--output-schema file cannot be read: ${path}`);
-  }
+  const text = readBoundedRegularFile(path, MAX_OUTPUT_SCHEMA_BYTES);
   let schema: unknown;
   try {
     schema = JSON.parse(text);
   } catch {
-    throw new Error(`--output-schema file is not valid JSON: ${path}`);
+    throw new OutputSchemaError("--output-schema file is not valid JSON", path);
   }
   if (typeof schema !== "object" || schema === null || Array.isArray(schema)) {
-    throw new Error(`--output-schema file must hold a JSON object: ${path}`);
+    throw new OutputSchemaError("--output-schema file must hold a JSON object", path);
   }
-  return JSON.stringify(schema);
+  const serialized = JSON.stringify(schema);
+  if (Buffer.byteLength(serialized, "utf8") > MAX_OUTPUT_SCHEMA_BYTES) {
+    throw new OutputSchemaError(`--output-schema file exceeds ${MAX_OUTPUT_SCHEMA_BYTES}-byte limit`, path);
+  }
+  return serialized;
 }
 
 function buildClaudeCommand(
@@ -384,7 +439,7 @@ function buildClaude(options: BuildOptions, env: Env): BuiltCommand {
     args.push("--output-format", "stream-json", "--verbose");
     args.push(...withClaudeEffort([], options.reasoningEffort));
     args.push(...withClaudeAllow([], options.allow));
-    args.push(...withClaudeOutputSchema([], options.outputSchemaFile));
+    args.push(...withClaudeOutputSchema([], options));
     return buildClaudeCommand(args, env, options.allow, { stdinFile: options.promptFile });
   }
 
@@ -393,7 +448,7 @@ function buildClaude(options: BuildOptions, env: Env): BuiltCommand {
   args.push(...(promptOnStdin ? [] : [options.prompt]), "--output-format", "stream-json", "--verbose");
   args.push(...withClaudeEffort([], options.reasoningEffort));
   args.push(...withClaudeAllow([], options.allow));
-  args.push(...withClaudeOutputSchema([], options.outputSchemaFile));
+  args.push(...withClaudeOutputSchema([], options));
   return buildClaudeCommand(args, env, options.allow, promptOnStdin ? { stdinText: options.prompt } : undefined);
 }
 
@@ -821,8 +876,11 @@ function validateToolFreeOptions(name: AgentName, options: BuildOptions): void {
   ) {
     throw new Error("--allow none cannot be used with --session");
   }
-  if (options.outputSchemaFile !== undefined && !supportsOutputSchema(name)) {
+  if ((options.outputSchemaFile !== undefined || options.outputSchemaJson !== undefined) && !supportsOutputSchema(name)) {
     throw new Error(`--output-schema is supported only by ${outputSchemaAgents.join(" and ")}`);
+  }
+  if (name === "codex" && options.outputSchemaFile !== undefined && options.outputSchemaJson === undefined) {
+    readOutputSchema(options.outputSchemaFile);
   }
 }
 
@@ -841,7 +899,7 @@ export function buildInteractiveAgentCommand(
   if (options.allow === "none") {
     throw new Error("--allow none cannot be used with --tmux");
   }
-  if (options.outputSchemaFile !== undefined) {
+  if (options.outputSchemaFile !== undefined || options.outputSchemaJson !== undefined) {
     throw new Error("--output-schema cannot be used with --tmux");
   }
   return getAgentHarness(name).buildInteractiveCommand(options, env);
