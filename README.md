@@ -103,6 +103,9 @@ headless antigravity --prompt "Summarize this repo" --usage
 # Use read-only mode for review/planning work.
 headless codex --allow read-only --prompt "Review this repo"
 
+# Answer only: no tools, no user config, final message as JSON that follows a schema (Claude and Codex).
+headless claude --allow none --output-schema schema.json --prompt-file task.md
+
 # Start or resume native sessions.
 headless codex --prompt "Continue the fix" --session bughunt
 headless codex --docker --session bughunt --prompt "Continue the fix in a durable Docker home"

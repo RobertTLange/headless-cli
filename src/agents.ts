@@ -9,7 +9,7 @@ import type {
   ReasoningEffort,
   WaitTier,
 } from "./types.js";
-import { accessSync, constants } from "node:fs";
+import { accessSync, constants, readFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { commandFromCustom, resolveAcpCommand } from "./acp.js";
 import { BUILTIN_AGENT_DEFAULTS } from "./config.js";
@@ -23,6 +23,36 @@ export const DEFAULT_GEMINI_MODEL = BUILTIN_AGENT_DEFAULTS.gemini.model ?? "gemi
 export const DEFAULT_OPENCODE_MODEL = BUILTIN_AGENT_DEFAULTS.opencode.model ?? "openai/gpt-5.4";
 export const DEFAULT_PI_MODEL = BUILTIN_AGENT_DEFAULTS.pi.model ?? "openai-codex/gpt-5.5";
 const claudeReadOnlyTools = "Read,Grep,Glob,LS,WebFetch,WebSearch";
+// `--allow none`: the agent only answers the prompt. Besides switching the built-in tools off, each harness also
+// skips whatever could add tools back (user/project settings, MCP servers, hooks, skills, plugins).
+// Claude is left with no tools. Codex has no switch for a few built-ins: apply_patch (refused by the read-only
+// sandbox), view_image (image files only) and its script sandbox (no filesystem, process or network access).
+const toolFreeAgents: AgentName[] = ["claude", "codex"];
+const outputSchemaAgents: AgentName[] = ["claude", "codex"];
+const claudeNoToolsArgs = ["--tools", "", "--strict-mcp-config", "--disable-slash-commands", "--setting-sources", ""];
+const codexNoToolsFeatures = [
+  "hooks",
+  "shell_tool",
+  "unified_exec",
+  "plugins",
+  "apps",
+  "browser_use",
+  "computer_use",
+  "in_app_browser",
+  "memories",
+  "image_generation",
+  "multi_agent",
+  "goals",
+];
+const codexNoToolsArgs = [
+  "--ignore-user-config",
+  "--ignore-rules",
+  "-c",
+  'web_search="disabled"',
+  "-c",
+  "project_doc_max_bytes=0",
+  ...codexNoToolsFeatures.flatMap((feature) => ["--disable", feature]),
+];
 const opencodeReadOnlyConfig = JSON.stringify({
   permission: {
     read: "allow",
@@ -70,6 +100,9 @@ function withCodexServiceTier(args: string[], fast = false): string[] {
 }
 
 function withClaudeAllow(args: string[], allow: AllowMode | undefined): string[] {
+  if (allow === "none") {
+    return [...args, ...claudeNoToolsArgs];
+  }
   if (allow === "read-only") {
     return [...args, "--allowedTools", claudeReadOnlyTools];
   }
@@ -271,6 +304,30 @@ function claudeEnv(env: Env): Env | undefined {
   return env.ANTHROPIC_API_KEY !== undefined && claudeOauthExists(env) ? { ANTHROPIC_API_KEY: undefined } : undefined;
 }
 
+// Claude takes the schema inline; Codex takes the file path.
+function withClaudeOutputSchema(args: string[], outputSchemaFile: string | undefined): string[] {
+  return outputSchemaFile ? [...args, "--json-schema", readOutputSchema(outputSchemaFile)] : args;
+}
+
+export function readOutputSchema(path: string): string {
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch {
+    throw new Error(`--output-schema file cannot be read: ${path}`);
+  }
+  let schema: unknown;
+  try {
+    schema = JSON.parse(text);
+  } catch {
+    throw new Error(`--output-schema file is not valid JSON: ${path}`);
+  }
+  if (typeof schema !== "object" || schema === null || Array.isArray(schema)) {
+    throw new Error(`--output-schema file must hold a JSON object: ${path}`);
+  }
+  return JSON.stringify(schema);
+}
+
 function buildClaudeCommand(args: string[], env: Env, extra?: Pick<BuiltCommand, "stdinFile">): BuiltCommand {
   return { ...commandWithOptionalEnv(claudeCommand(env), args, claudeEnv(env)), ...extra };
 }
@@ -288,12 +345,14 @@ function buildClaude(options: BuildOptions, env: Env): BuiltCommand {
     args.push("--output-format", "stream-json", "--verbose");
     args.push(...withClaudeEffort([], options.reasoningEffort));
     args.push(...withClaudeAllow([], options.allow));
+    args.push(...withClaudeOutputSchema([], options.outputSchemaFile));
     return buildClaudeCommand(args, env, { stdinFile: options.promptFile });
   }
 
   args.push(options.prompt, "--output-format", "stream-json", "--verbose");
   args.push(...withClaudeEffort([], options.reasoningEffort));
   args.push(...withClaudeAllow([], options.allow));
+  args.push(...withClaudeOutputSchema([], options.outputSchemaFile));
   return buildClaudeCommand(args, env);
 }
 
@@ -304,9 +363,11 @@ function codexModel(options: BuildOptions, env: Env): string | undefined {
 function buildCodex(options: BuildOptions, env: Env): BuiltCommand {
   const model = codexModel(options, env);
   const args = [
-    ...(options.allow === "read-only"
-      ? ["--sandbox", "read-only", "--ask-for-approval", "never", "--search"]
-      : ["--dangerously-bypass-approvals-and-sandbox"]),
+    ...(options.allow === "none"
+      ? ["--sandbox", "read-only", "--ask-for-approval", "never"]
+      : options.allow === "read-only"
+        ? ["--sandbox", "read-only", "--ask-for-approval", "never", "--search"]
+        : ["--dangerously-bypass-approvals-and-sandbox"]),
     ...(options.profile ? ["--profile", options.profile] : []),
     "exec",
     ...(options.sessionMode === "resume" && options.sessionId ? ["resume"] : []),
@@ -315,6 +376,8 @@ function buildCodex(options: BuildOptions, env: Env): BuiltCommand {
     ...(options.reasoningEffort ? ["-c", `model_reasoning_effort="${options.reasoningEffort}"`] : []),
     "--json",
     "--skip-git-repo-check",
+    ...(options.allow === "none" ? codexNoToolsArgs : []),
+    ...(options.outputSchemaFile ? ["--output-schema", options.outputSchemaFile] : []),
   ];
   if (options.sessionMode === "resume" && options.sessionId) {
     args.push(options.sessionId);
@@ -662,8 +725,29 @@ export function getAgentConfig(name: AgentName): AgentConfig {
   };
 }
 
+export function supportsAllowNone(name: AgentName): boolean {
+  return toolFreeAgents.includes(name);
+}
+
+export function supportsOutputSchema(name: AgentName): boolean {
+  return outputSchemaAgents.includes(name);
+}
+
+function validateToolFreeOptions(name: AgentName, options: BuildOptions): void {
+  if (options.allow === "none" && !supportsAllowNone(name)) {
+    throw new Error(`--allow none is supported only by ${toolFreeAgents.join(" and ")}`);
+  }
+  if (options.allow === "none" && options.profile !== undefined) {
+    throw new Error("--allow none cannot be used with --profile; it skips the Codex user config that defines profiles");
+  }
+  if (options.outputSchemaFile !== undefined && !supportsOutputSchema(name)) {
+    throw new Error(`--output-schema is supported only by ${outputSchemaAgents.join(" and ")}`);
+  }
+}
+
 export function buildAgentCommand(name: AgentName, options: BuildOptions, env: Env = process.env): BuiltCommand {
   validateProfileAgent(name, options.profile);
+  validateToolFreeOptions(name, options);
   return getAgentHarness(name).buildCommand(options, env);
 }
 
@@ -673,6 +757,12 @@ export function buildInteractiveAgentCommand(
   env: Env = process.env,
 ): BuiltCommand {
   validateProfileAgent(name, options.profile);
+  if (options.allow === "none") {
+    throw new Error("--allow none cannot be used with --tmux");
+  }
+  if (options.outputSchemaFile !== undefined) {
+    throw new Error("--output-schema cannot be used with --tmux");
+  }
   return getAgentHarness(name).buildInteractiveCommand(options, env);
 }
 

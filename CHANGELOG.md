@@ -2,6 +2,9 @@
 
 ## TBD
 
+- Added `--allow none` for one-shot Claude and Codex runs: the agent only answers the prompt, with tools off and user config, MCP servers, hooks, skills and plugins skipped. Other agents, `--tmux`, `--role`/`--run` and Codex `--profile` are rejected instead of running with tools.
+- Added `--output-schema <path>` for local one-shot Claude and Codex runs, so the final message is JSON that follows the given JSON Schema.
+
 ## 0.6.1 - 2026-08-12
 
 - Fixed Modal runs to use the immutable, verified v0.6.0 runtime image digest instead of a stale cached `latest` tag.

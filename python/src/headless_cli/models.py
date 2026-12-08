@@ -13,7 +13,7 @@ Agent = Literal[
     "pi",
     "acp",
 ]
-AllowMode = Literal["read-only", "yolo"]
+AllowMode = Literal["none", "read-only", "yolo"]
 ReasoningEffort = Literal["low", "medium", "high", "xhigh"]
 Role = Literal["orchestrator", "explorer", "worker", "reviewer"]
 Coordination = Literal["session", "tmux", "oneshot"]

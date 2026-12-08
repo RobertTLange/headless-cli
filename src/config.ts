@@ -234,7 +234,7 @@ function parseConfigReasoningEffort(value: string, lineNumber: number): Reasonin
 }
 
 function parseConfigAllow(value: string, lineNumber: number): AllowMode {
-  if (value === "read-only" || value === "yolo") {
+  if (value === "none" || value === "read-only" || value === "yolo") {
     return value;
   }
   throw new Error(`unsupported headless config allow at line ${lineNumber}: ${value}`);
