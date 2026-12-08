@@ -4,8 +4,8 @@
 
 - Added automatic bounded retries for native Codex model-capacity failures in local, Docker, and Modal runs, preserving sessions, billing policy, cancellation, deadlines, and per-attempt usage. Set `HEADLESS_CAPACITY_RETRIES=0` to disable.
 - Fixed run coordination to recover stale run and node locks after owner crashes, retain async ownership for the full detached process tree, and handle Windows process probing and state replacement safely (#28).
-- Added `--allow none` for one-shot Claude and Codex runs: the agent only answers the prompt, with tools off and user config, MCP servers, hooks, skills and plugins skipped. Claude prompts go in on stdin with `@path` file mentions off, so prompt text cannot become an option or pull in files. Other agents, `--tmux`, `send`, `--role`/`--run`, `run` commands and Codex `--profile` are rejected instead of running with tools.
-- Added `--output-schema <path>` for local one-shot Claude and Codex runs, so the final message is JSON that follows the given JSON Schema (for Claude, its validated structured output).
+- Added `--allow none` for local ephemeral one-shot Claude (`>= 2.1.299`) and Codex runs: the agent only answers the prompt, with tools off, session persistence off, auto-memory off, and user config, MCP servers, hooks, skills and plugins skipped. Claude prompts go in on stdin with `@path` file mentions off, so prompt text cannot become an option or pull in files. Other agents, `--tmux`, `--docker`, `--modal`, `--session`, `--show-config`, `send`, `--role`/`--run`, `run` commands and Codex `--profile` are rejected instead of running with tools.
+- Added `--output-schema <path>` for local one-shot Claude and Codex runs (and Python SDK `output_schema`), so the final message is JSON that follows the given JSON Schema (for Claude, its validated structured output, failing closed on structured-output retry errors).
 
 ## 0.6.1 - 2026-08-12
 

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -13,6 +13,7 @@ import {
 } from "../src/agents.ts";
 import { runCli } from "../src/cli.ts";
 import { parseHeadlessConfig } from "../src/config.ts";
+import { cronPidPath, readCronJob } from "../src/cron.ts";
 import { handleCronCommand } from "../src/cron-commands.ts";
 import { collectForwardedEnvEntries } from "../src/env.ts";
 
@@ -332,8 +333,10 @@ test("CLI rejects output schemas outside local one-shot claude and codex runs", 
     [["pi", "--output-schema", path, "--prompt", "hello", "--print-command"], scope],
     [["claude", "--output-schema", path, "--tmux", "--prompt", "hello", "--print-command"], scope],
     [["claude", "--output-schema", path, "--role", "worker", "--prompt", "hello", "--print-command"], scope],
+    [["claude", "--output-schema", path, "--show-config"], scope],
     [["cron", "add", "claude", "--every", "1h", "--output-schema", path, "--prompt", "hello"], scope],
     [["claude", "--output-schema", path, "--docker", "--prompt", "hello", "--print-command"], /cannot be used with --docker or --modal/],
+    [["codex", "--output-schema", path, "--modal", "--prompt", "hello", "--print-command"], /cannot be used with --docker or --modal/],
     [["claude", "--output-schema", `${path}.missing`, "--prompt", "hello", "--print-command"], /--output-schema file cannot be read/],
   ];
   for (const [args, message] of cases) {
@@ -341,6 +344,144 @@ test("CLI rejects output schemas outside local one-shot claude and codex runs", 
     assert.equal(result.code, 2, args.join(" "));
     assert.match(result.stderr, message);
   }
+});
+
+test("cron add accepts local tool-free claude and codex jobs", async () => {
+  const cronDir = join(schemaDir, "cron-store");
+  mkdirSync(cronDir, { recursive: true });
+  const env = { ...process.env, HEADLESS_CRON_DIR: cronDir };
+  writeFileSync(cronPidPath(env), `${process.pid}\n`);
+
+  const stdout: string[] = [];
+  const stderr: string[] = [];
+  const code = await runCli(
+    ["cron", "add", "claude", "--name", "classify", "--every", "1h", "--allow", "none", "--prompt", "hello"],
+    {
+      env,
+      stdinIsTTY: true,
+      stdout: (text) => stdout.push(text),
+      stderr: (text) => stderr.push(text),
+    },
+  );
+  assert.equal(code, 0, stderr.join(""));
+  assert.ok(readCronJob(env, "classify")?.command.args.includes("--allow"));
+  assert.ok(readCronJob(env, "classify")?.command.args.includes("none"));
+});
+
+test("CLI executes tool-free Claude with schema via stdin and extracts structured_output in raw and SDK modes", async () => {
+  const path = schemaFile("e2e.json", JSON.stringify(schema));
+  const capturePath = join(schemaDir, "claude-e2e-capture.json");
+  const fakeClaude = join(schemaDir, "claude-e2e-ok");
+  writeFileSync(
+    fakeClaude,
+    [
+      "#!/usr/bin/env node",
+      'const fs = require("node:fs");',
+      'if (process.argv[2] === "--version") { console.log("2.1.337 (Claude Code)"); process.exit(0); }',
+      'const stdin = fs.readFileSync(0, "utf8");',
+      `fs.writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({ argv: process.argv.slice(2), stdin, fileMentions: process.env.CLAUDE_CODE_DISABLE_FILE_MENTIONS, autoMemory: process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY }));`,
+      'console.log(JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "draft" }] } }));',
+      'console.log(JSON.stringify({ type: "result", subtype: "success", result: "", structured_output: { answer: "Paris" } }));',
+    ].join("\n"),
+  );
+  chmodSync(fakeClaude, 0o755);
+
+  const env = {
+    PATH: process.env.PATH,
+    HOME: schemaDir,
+    CLAUDE_BIN: fakeClaude,
+    CLAUDE_CODE_OAUTH_TOKEN: "test-token",
+  };
+  const prompt = "--mcp-config=@/etc/passwd";
+
+  const rawStdout: string[] = [];
+  const rawStderr: string[] = [];
+  const rawCode = await runCli(
+    ["claude", "--allow", "none", "--output-schema", path, "--prompt", prompt],
+    { env, stdout: (text) => rawStdout.push(text), stderr: (text) => rawStderr.push(text) },
+  );
+  assert.equal(rawCode, 0, rawStderr.join(""));
+  assert.equal(rawStdout.join("").trim(), '{"answer":"Paris"}');
+
+  const captured = JSON.parse(readFileSync(capturePath, "utf8")) as {
+    argv: string[];
+    stdin: string;
+    fileMentions: string;
+    autoMemory: string;
+  };
+  assert.equal(captured.stdin, prompt);
+  assert.ok(!captured.argv.includes(prompt));
+  assert.equal(captured.fileMentions, "1");
+  assert.equal(captured.autoMemory, "1");
+  assert.ok(captured.argv.includes("--no-session-persistence"));
+  assert.equal(captured.argv[captured.argv.indexOf("--settings") + 1], '{"autoMemoryEnabled":false}');
+
+  const sdkStdout: string[] = [];
+  const sdkCode = await runCli(
+    ["claude", "--allow", "none", "--output-schema", path, "--prompt", prompt, "--sdk-format", "json"],
+    { env, stdout: (text) => sdkStdout.push(text), stderr: () => undefined },
+  );
+  assert.equal(sdkCode, 0);
+  const envelope = JSON.parse(sdkStdout.join("")) as { type: string; data: { finalMessage: string } };
+  assert.equal(envelope.type, "result");
+  assert.equal(envelope.data.finalMessage, '{"answer":"Paris"}');
+});
+
+test("CLI fails closed on Claude structured-output retry errors and old Claude binaries", async () => {
+  const path = schemaFile("e2e-err.json", JSON.stringify(schema));
+  const errClaude = join(schemaDir, "claude-e2e-err");
+  writeFileSync(
+    errClaude,
+    [
+      "#!/usr/bin/env node",
+      'if (process.argv[2] === "--version") { console.log("2.1.337 (Claude Code)"); process.exit(0); }',
+      'console.log(JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "prose fallback" }] } }));',
+      'console.log(JSON.stringify({ type: "result", subtype: "error_max_structured_output_retries", is_error: true, errors: ["Schema validation failed"] }));',
+      "process.exit(1);",
+    ].join("\n"),
+  );
+  chmodSync(errClaude, 0o755);
+
+  const env = {
+    PATH: process.env.PATH,
+    HOME: schemaDir,
+    CLAUDE_BIN: errClaude,
+    CLAUDE_CODE_OAUTH_TOKEN: "test-token",
+  };
+
+  const rawStdout: string[] = [];
+  const rawStderr: string[] = [];
+  const rawCode = await runCli(
+    ["claude", "--allow", "none", "--output-schema", path, "--prompt", "hello"],
+    { env, stdout: (text) => rawStdout.push(text), stderr: (text) => rawStderr.push(text) },
+  );
+  assert.equal(rawCode, 1);
+  assert.equal(rawStdout.join(""), "");
+  assert.match(rawStderr.join(""), /claude error: Schema validation failed/);
+
+  const sdkStdout: string[] = [];
+  const sdkCode = await runCli(
+    ["claude", "--allow", "none", "--output-schema", path, "--prompt", "hello", "--sdk-format", "json"],
+    { env, stdout: (text) => sdkStdout.push(text), stderr: () => undefined },
+  );
+  assert.equal(sdkCode, 1);
+  const sdkEnvelope = JSON.parse(sdkStdout.join("")) as { type: string; error: { message: string } };
+  assert.equal(sdkEnvelope.type, "error");
+  assert.equal(sdkEnvelope.error.message, "claude error: Schema validation failed");
+
+  const oldClaude = join(schemaDir, "claude-e2e-old");
+  writeFileSync(oldClaude, '#!/bin/sh\necho "2.1.119 (Claude Code)"\n');
+  chmodSync(oldClaude, 0o755);
+  const oldStdout: string[] = [];
+  const oldCode = await runCli(
+    ["claude", "--allow", "none", "--prompt", "hello", "--sdk-format", "json"],
+    { env: { ...env, CLAUDE_BIN: oldClaude }, stdout: (text) => oldStdout.push(text), stderr: () => undefined },
+  );
+  assert.equal(oldCode, 2);
+  const oldEnvelope = JSON.parse(oldStdout.join("")) as { type: string; error: { message: string } };
+  assert.equal(oldEnvelope.type, "error");
+  assert.match(oldEnvelope.error.message, /requires Claude Code >= 2\.1\.299 \(found 2\.1\.119\)/);
+  assert.ok(!oldStdout.join("").includes(schemaDir));
 });
 
 test("large stdinText prompts survive early child exit without crashing on EPIPE", async () => {

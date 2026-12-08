@@ -238,7 +238,7 @@ headless cron kill inbox-triage
 headless cron rm inbox-triage --force
 ```
 
-Cron jobs accept detached-safe one-shot options such as `--model`, Codex-only `--profile`, `--fast` (Codex and Claude only), `--reasoning-effort`, `--allow`, `--work-dir`, `--docker`, `--modal`, `--timeout`, `--json`, `--debug`, and `--usage`. Interactive tmux/session/run-management flags are intentionally rejected for scheduled jobs.
+Cron jobs accept detached-safe one-shot options such as `--model`, Codex-only `--profile`, `--fast` (Codex and Claude only), `--reasoning-effort`, `--allow` (`none` for local Claude/Codex without `--profile`, `--docker`, or `--modal`), `--work-dir`, `--docker`, `--modal`, `--timeout`, `--json`, `--debug`, and `--usage`. Interactive tmux/session/run-management flags and `--output-schema` are intentionally rejected for scheduled jobs.
 
 ## Multi-Agent Orchestration
 
