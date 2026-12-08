@@ -2069,8 +2069,10 @@ async function executeCommand(
           terminateChild(124);
         }, options.timeoutSeconds * 1000);
       }
-      if (command.stdinText !== undefined) {
-        child.stdin?.end(command.stdinText);
+      if (command.stdinText !== undefined && child.stdin) {
+        // An early-exiting child can close stdin before a large prompt drains; swallow EPIPE so exit reporting runs cleanly.
+        child.stdin.on("error", () => undefined);
+        child.stdin.end(command.stdinText);
       }
       child.stdout?.setEncoding("utf8");
       child.stdout?.on("data", (chunk: string) => {

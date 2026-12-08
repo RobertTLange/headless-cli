@@ -329,3 +329,28 @@ test("CLI rejects output schemas outside local one-shot claude and codex runs", 
     assert.match(result.stderr, message);
   }
 });
+
+test("large stdinText prompts survive early child exit without crashing on EPIPE", async () => {
+  const earlyExitBin = join(schemaDir, "claude-early-exit");
+  writeFileSync(
+    earlyExitBin,
+    '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "2.1.319 (Claude Code)"; exit 0; fi\nexit 17\n',
+  );
+  chmodSync(earlyExitBin, 0o755);
+  const stdout: string[] = [];
+  const stderr: string[] = [];
+  const code = await runCli(
+    ["claude", "--allow", "none", "--prompt", "x".repeat(512 * 1024)],
+    {
+      env: {
+        PATH: process.env.PATH,
+        HOME: schemaDir,
+        CLAUDE_BIN: earlyExitBin,
+        CLAUDE_CODE_OAUTH_TOKEN: "test-token",
+      },
+      stdout: (text) => stdout.push(text),
+      stderr: (text) => stderr.push(text),
+    },
+  );
+  assert.equal(code, 17);
+});

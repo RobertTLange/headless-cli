@@ -170,9 +170,18 @@ function candidateFromRecord(record: JsonRecord, agent: AgentName): string {
     if (contentText) return contentText;
   }
 
-  // With an output schema Claude reports the validated object here; its `result` text is only a copy that may be absent.
-  if (agent === "claude" && rowType === "result" && typeof record.structured_output === "object" && record.structured_output !== null) {
+  // With an output schema Claude reports the validated value here; its `result` text is only a copy that may be absent.
+  if (
+    agent === "claude" &&
+    rowType === "result" &&
+    !record.is_error &&
+    record.structured_output !== undefined &&
+    record.structured_output !== null
+  ) {
     return JSON.stringify(record.structured_output);
+  }
+  if (agent === "claude" && isClaudeResultError(record)) {
+    return "";
   }
 
   for (const field of ["result", "response", "final_message", "finalMessage", "final_answer", "finalAnswer", "output"]) {
@@ -266,9 +275,34 @@ function formatErrorRecord(record: JsonRecord): string {
   return message || name;
 }
 
+function isClaudeResultError(record: JsonRecord): boolean {
+  return asString(record.type).trim().toLowerCase() === "result" && record.is_error === true;
+}
+
+function hasClaudeErrorResult(values: unknown[]): boolean {
+  const resultRecords = values
+    .flatMap(flattenRecords)
+    .filter((record) => asString(record.type).trim().toLowerCase() === "result");
+  return resultRecords.at(-1)?.is_error === true;
+}
+
+export function isTerminalAgentError(agent: AgentName, stdout: string): boolean {
+  return agent === "claude" && hasClaudeErrorResult(parseJsonValues(stdout));
+}
+
 export function extractAgentError(agent: AgentName, stdout: string): string {
   const records = parseJsonValues(stdout).flatMap(flattenRecords);
   for (const record of records) {
+    if (agent === "claude" && isClaudeResultError(record)) {
+      const errors = asArray(record.errors)
+        .map((item) => asString(item).trim())
+        .filter(Boolean)
+        .join("; ");
+      const detail = errors || asString(record.result).trim() || asString(record.subtype).trim();
+      if (detail) return `${agent} error: ${detail}`;
+      continue;
+    }
+
     const rowType = asString(record.type).trim().toLowerCase();
     if (rowType !== "error" && Object.keys(asRecord(record.error)).length === 0) {
       continue;
@@ -358,6 +392,9 @@ export function extractFinalMessage(agent: AgentName, stdout: string): string {
   }
 
   const values = parseJsonValues(stdout);
+  if (agent === "claude" && hasClaudeErrorResult(values)) {
+    return "";
+  }
   if (agent === "gemini") {
     const deltaMessage = extractGeminiDeltaMessage(values);
     if (deltaMessage) return deltaMessage;
