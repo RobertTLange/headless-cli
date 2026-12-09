@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { extractAgentError, extractFinalMessage, extractUsageSummary, priceUsageSummary } from "../src/output.ts";
+import {
+  extractAgentError,
+  extractFinalMessage,
+  extractNativeSessionId,
+  extractUsageSummary,
+  priceUsageSummary,
+} from "../src/output.ts";
 import { extractRunNodeMetrics } from "../src/run-metrics.ts";
 import { SdkTraceWriter } from "../src/sdk.ts";
 import type { AgentName } from "../src/types.ts";
@@ -214,6 +220,59 @@ test("does not expose raw Antigravity JSON records without a final message", () 
     extractFinalMessage("antigravity", JSON.stringify({ type: "SESSION_META", payload: { cwd: "/secret/workspace" } })),
     "",
   );
+  assert.equal(
+    extractFinalMessage(
+      "antigravity",
+      JSON.stringify({ event: "init", conversation_id: "agy-init-1", init: { model: "gemini-4-neon" } }),
+    ),
+    "",
+  );
+});
+
+test("extracts Antigravity final message, session ID, and errors from stream-json events", () => {
+  const stream = [
+    JSON.stringify({
+      event: "init",
+      conversation_id: "0ceb21b6-6592-4eb7-aef5-9d8080d72b69",
+      init: { model: "gemini-4-neon-high", cwd: "/repo" },
+    }),
+    JSON.stringify({
+      event: "step_update",
+      step_update: {
+        conversation_id: "0ceb21b6-6592-4eb7-aef5-9d8080d72b69",
+        step_index: 1,
+        state: "DONE",
+        step_type: "agent_response",
+        text_delta: "OK\n",
+      },
+    }),
+    JSON.stringify({
+      event: "result",
+      result: {
+        conversation_id: "0ceb21b6-6592-4eb7-aef5-9d8080d72b69",
+        status: "SUCCESS",
+        response: "OK\n",
+        usage: { input_tokens: 14653, output_tokens: 70, thinking_tokens: 68, cache_read_tokens: 0, total_tokens: 14723 },
+      },
+    }),
+  ].join("\n");
+
+  assert.equal(extractFinalMessage("antigravity", stream), "OK");
+  assert.equal(extractNativeSessionId("antigravity", stream), "0ceb21b6-6592-4eb7-aef5-9d8080d72b69");
+  assert.equal(extractAgentError("antigravity", stream), "");
+
+  const errorStream = JSON.stringify({
+    event: "result",
+    result: {
+      conversation_id: "agy-err-1",
+      status: "ERROR",
+      error: "quota exceeded",
+      response: "ignored partial text",
+    },
+  });
+  assert.equal(extractFinalMessage("antigravity", errorStream), "");
+  assert.equal(extractNativeSessionId("antigravity", errorStream), "agy-err-1");
+  assert.equal(extractAgentError("antigravity", errorStream), "antigravity error: quota exceeded");
 });
 
 test("extracts final Gemini assistant message from JSON object trace", () => {
@@ -428,6 +487,89 @@ test("extracts Antigravity turn usage from the latest status payload and prices 
     pricingSource: "models.dev",
     pricingStatus: "priced",
   });
+});
+
+test("extracts Antigravity stream-json usage and prices Gemini 4 models", () => {
+  const stream = [
+    JSON.stringify({
+      event: "init",
+      conversation_id: "agy-4",
+      init: { model: "gemini-4-neon-high" },
+    }),
+    JSON.stringify({
+      event: "result",
+      result: {
+        conversation_id: "agy-4",
+        status: "SUCCESS",
+        response: "OK\n",
+        usage: {
+          input_tokens: 1000,
+          output_tokens: 50,
+          thinking_tokens: 30,
+          cache_read_tokens: 200,
+          total_tokens: 1050,
+        },
+      },
+    }),
+  ].join("\n");
+
+  const summary = priceUsageSummary(extractUsageSummary("antigravity", stream), {
+    google: {
+      models: {
+        "gemini-4-neon": {
+          cost: { input: 3, cache_read: 0.15, output: 15 },
+        },
+      },
+    },
+  });
+
+  assert.deepEqual(summary, {
+    agent: "antigravity",
+    provider: "google",
+    model: "gemini-4-neon-high",
+    inputTokens: 800,
+    cacheReadTokens: 200,
+    cacheWriteTokens: 0,
+    outputTokens: 50,
+    reasoningOutputTokens: 30,
+    totalTokens: 1050,
+    usageStatus: "reported",
+    cost: {
+      input: 0.0024,
+      cacheRead: 0.00003,
+      cacheWrite: 0,
+      output: 0.00075,
+      total: 0.00318,
+    },
+    costBasis: "api-list-price-estimate",
+    pricingSource: "models.dev",
+    pricingStatus: "priced",
+  });
+
+  const displayTrace = JSON.stringify({
+    type: "headless.antigravity.usage",
+    model: { display_name: "Gemini 4 Carbon (XHigh)" },
+    context_window: {
+      current_usage: {
+        input_tokens: 1000,
+        output_tokens: 100,
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: 0,
+      },
+    },
+  });
+  const displaySummary = priceUsageSummary(extractUsageSummary("antigravity", displayTrace), {
+    google: {
+      models: {
+        "gemini-4-carbon": {
+          cost: { input: 4, output: 20 },
+        },
+      },
+    },
+  });
+  assert.equal(displaySummary.provider, "google");
+  assert.equal(displaySummary.pricingStatus, "priced");
+  assert.equal(displaySummary.cost?.total, 0.006);
 });
 
 test("does not guess an Antigravity API-equivalent price for an unmapped model", () => {

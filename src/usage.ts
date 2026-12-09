@@ -226,19 +226,97 @@ function extractProvider(records: JsonRecord[], context: UsageContext, agent: Ag
 }
 
 function antigravityPricingModel(model: string): { provider?: string; model?: string } {
-  const baseModel = model.replace(/\s+\((?:low|medium|high|thinking)\)$/i, "").trim();
-  const normalized = baseModel.toLowerCase();
-  if (normalized === "gemini 3.5 flash") return { provider: "google", model: "gemini-3.5-flash" };
-  if (normalized === "gemini 3.1 pro") return { provider: "google", model: "gemini-3.1-pro-preview" };
-  if (normalized === "claude sonnet 4.6") return { provider: "anthropic", model: "claude-sonnet-4-6" };
-  if (normalized === "claude opus 4.6") return { provider: "anthropic", model: "claude-opus-4-6" };
+  const baseModel = model
+    .replace(/\s+\((?:none|low|medium|high|xhigh|max|thinking)\)$/i, "")
+    .replace(/-(?:none|low|medium|high|xhigh|max)$/i, "")
+    .trim();
+  const normalized = baseModel.toLowerCase().replace(/[\s_]+/g, "-");
+  if (normalized === "gemini-4-neon") return { provider: "google", model: "gemini-4-neon" };
+  if (normalized === "gemini-4-carbon") return { provider: "google", model: "gemini-4-carbon" };
+  if (normalized === "gemini-4-argon") return { provider: "google", model: "gemini-4-argon" };
+  if (normalized === "gemini-4-hydrogen") return { provider: "google", model: "gemini-4-hydrogen" };
+  if (normalized === "gemini-3.5-flash") return { provider: "google", model: "gemini-3.5-flash" };
+  if (normalized === "gemini-3.1-pro" || normalized === "gemini-3.1-pro-preview") {
+    return { provider: "google", model: "gemini-3.1-pro-preview" };
+  }
+  if (normalized === "claude-sonnet-4.6" || normalized === "claude-sonnet-4-6") {
+    return { provider: "anthropic", model: "claude-sonnet-4-6" };
+  }
+  if (normalized === "claude-opus-4.6" || normalized === "claude-opus-4-6") {
+    return { provider: "anthropic", model: "claude-opus-4-6" };
+  }
   return {};
+}
+
+function extractAntigravityStreamUsage(
+  records: JsonRecord[],
+  context: UsageContext,
+): UsageSummary | undefined {
+  const resultRecord = latestRecordWith(records, (item) => {
+    if (asString(item.event).trim().toLowerCase() !== "result") return false;
+    const usage = asRecord(asRecord(item.result).usage);
+    return hasNumericField(usage, [
+      "input_tokens",
+      "output_tokens",
+      "cache_read_tokens",
+      "cache_read_input_tokens",
+      "thinking_tokens",
+    ]);
+  });
+  if (!resultRecord) return undefined;
+
+  const result = asRecord(resultRecord.result);
+  const usage = asRecord(result.usage);
+  const initRecord = latestRecordWith(
+    records,
+    (item) => asString(item.event).trim().toLowerCase() === "init" && asString(asRecord(item.init).model).trim().length > 0,
+  );
+  const model =
+    asString(asRecord(initRecord?.init).model).trim() ||
+    asString(result.model).trim() ||
+    requestedProviderModel(context).model;
+  const pricingModel = antigravityPricingModel(model ?? "");
+
+  const rawInputTokens = asNumber(usage.input_tokens);
+  const cacheReadTokens = asNumber(usage.cache_read_tokens ?? usage.cache_read_input_tokens);
+  const cacheWriteTokens = asNumber(usage.cache_write_tokens ?? usage.cache_creation_input_tokens);
+  const outputTokens = asNumber(usage.output_tokens);
+  const reasoningOutputTokens = asNumber(usage.thinking_tokens);
+  const reportedTotal = asNumber(usage.total_tokens);
+  const inputTokens =
+    reportedTotal > 0 && reportedTotal === rawInputTokens + cacheReadTokens + cacheWriteTokens + outputTokens
+      ? rawInputTokens
+      : nonOverlappingInputTokens(rawInputTokens, cacheReadTokens, cacheWriteTokens);
+
+  return summarizeUsage({
+    agent: "antigravity",
+    provider: pricingModel.provider,
+    model,
+    inputTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    outputTokens,
+    reasoningOutputTokens,
+    modelBreakdowns: [
+      {
+        provider: pricingModel.provider,
+        model: pricingModel.model,
+        inputTokens,
+        cacheReadTokens,
+        cacheWriteTokens,
+        outputTokens,
+      },
+    ],
+  });
 }
 
 function extractAntigravityUsage(
   records: JsonRecord[],
   context: UsageContext,
 ): UsageSummary | undefined {
+  const streamUsage = extractAntigravityStreamUsage(records, context);
+  if (streamUsage) return streamUsage;
+
   const record = latestRecordWith(records, (item) => {
     if (asString(item.type) !== "headless.antigravity.usage") return false;
     const usage = asRecord(asRecord(item.context_window).current_usage);

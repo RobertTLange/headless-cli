@@ -22,6 +22,8 @@ const antigravityTraceTypes = new Set([
   "system message",
   "user input",
 ]);
+const antigravityStreamEvents = new Set(["init", "step_update", "result", "error"]);
+const antigravityErrorStatuses = new Set(["ERROR", "FAILED", "CANCELLED", "CANCELED"]);
 
 function asRecord(value: unknown): JsonRecord {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as JsonRecord) : {};
@@ -145,6 +147,15 @@ function candidateFromRecord(record: JsonRecord, agent: AgentName): string {
     }
   }
 
+  if (agent === "antigravity" && asString(record.event).trim().toLowerCase() === "result") {
+    const result = asRecord(record.result);
+    const status = asString(result.status).trim().toUpperCase();
+    if (!antigravityErrorStatuses.has(status)) {
+      const text = joinText(result.response || result.content || result.text);
+      if (text) return text;
+    }
+  }
+
   const message = asRecord(record.message);
   if (Object.keys(message).length > 0) {
     const messageRole = roleFromRecord(message) || roleFromRecord(record);
@@ -228,6 +239,16 @@ function collectCandidates(value: unknown, agent: AgentName): string[] {
   return candidates;
 }
 
+function isAntigravityStreamEvent(record: JsonRecord): boolean {
+  const event = asString(record.event).trim().toLowerCase();
+  if (!antigravityStreamEvents.has(event)) return false;
+  return (
+    Object.hasOwn(record, event) ||
+    Object.hasOwn(record, "conversation_id") ||
+    Object.hasOwn(record, "error")
+  );
+}
+
 function isAntigravityTraceValue(value: unknown): boolean {
   if (Array.isArray(value)) {
     return value.some(isAntigravityTraceValue);
@@ -238,6 +259,7 @@ function isAntigravityTraceValue(value: unknown): boolean {
 
   return (
     antigravityTraceTypes.has(normalizeType(record.type)) ||
+    isAntigravityStreamEvent(record) ||
     Object.hasOwn(record, "step_index") ||
     Object.hasOwn(record, "created_at")
   );
@@ -290,9 +312,37 @@ export function isTerminalAgentError(agent: AgentName, stdout: string): boolean 
   return agent === "claude" && hasClaudeErrorResult(parseJsonValues(stdout));
 }
 
+function extractAntigravityRecordError(record: JsonRecord): string {
+  const event = asString(record.event).trim().toLowerCase();
+  if (event === "error") {
+    const detail = asString(record.error).trim() || formatErrorRecord(record);
+    return detail || "error";
+  }
+  if (event === "result") {
+    const result = asRecord(record.result);
+    const status = asString(result.status).trim().toUpperCase();
+    const resultErrorText = asString(result.error).trim();
+    const resultErrorObj = asRecord(result.error);
+    if (antigravityErrorStatuses.has(status) || resultErrorText || Object.keys(resultErrorObj).length > 0) {
+      return (
+        resultErrorText ||
+        (Object.keys(resultErrorObj).length > 0 ? formatErrorRecord({ error: resultErrorObj }) : "") ||
+        asString(result.message).trim() ||
+        status.toLowerCase()
+      );
+    }
+  }
+  return "";
+}
+
 export function extractAgentError(agent: AgentName, stdout: string): string {
   const records = parseJsonValues(stdout).flatMap(flattenRecords);
   for (const record of records) {
+    if (agent === "antigravity") {
+      const agyError = extractAntigravityRecordError(record);
+      if (agyError) return `${agent} error: ${agyError}`;
+    }
+
     if (agent === "claude" && isClaudeResultError(record)) {
       const errors = asArray(record.errors)
         .map((item) => asString(item).trim())
@@ -405,10 +455,17 @@ export function extractFinalMessage(agent: AgentName, stdout: string): string {
 }
 
 export function extractNativeSessionId(agent: AgentName, stdout: string): string {
+  const records = parseJsonValues(stdout).flatMap(flattenRecords);
   if (agent === "antigravity") {
+    for (const record of records) {
+      const conversationId =
+        asString(record.conversation_id).trim() ||
+        asString(asRecord(record.result).conversation_id).trim() ||
+        asString(asRecord(record.step_update).conversation_id).trim();
+      if (conversationId) return conversationId;
+    }
     return "";
   }
-  const records = parseJsonValues(stdout).flatMap(flattenRecords);
   for (const record of records) {
     if (agent === "codex") {
       const threadId = asString(record.thread_id).trim();
