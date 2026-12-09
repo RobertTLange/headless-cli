@@ -389,6 +389,27 @@ test("CLI maps Cursor reasoning effort to model variants", async () => {
   assert.equal(stderr.join(""), "");
 });
 
+test("CLI forwards reasoning effort to Antigravity without warning", async () => {
+  assert.deepEqual(
+    buildInteractiveAgentCommand("antigravity", { prompt: "hello", model: "gemini-4-neon", reasoningEffort: "xhigh" }, {}),
+    {
+      command: "agy",
+      args: ["--model", "gemini-4-neon", "--effort", "xhigh", "--dangerously-skip-permissions"],
+    },
+  );
+
+  const stdout: string[] = [];
+  const stderr: string[] = [];
+  const code = await runCli(["antigravity", "--reasoning-effort", "high", "--prompt", "hello", "--print-command"], {
+    stdout: (text) => stdout.push(text),
+    stderr: (text) => stderr.push(text),
+  });
+
+  assert.equal(code, 0);
+  assert.match(stdout.join(""), /^agy --effort high -p hello --dangerously-skip-permissions\n$/);
+  assert.equal(stderr.join(""), "");
+});
+
 test("CLI warns when Gemini reasoning effort is unsupported", async () => {
   const stdout: string[] = [];
   const stderr: string[] = [];

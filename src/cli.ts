@@ -910,8 +910,8 @@ function unsupportedReasoningEffortWarning(
   if (mode === "tmux" && agent === "opencode" && !opencodeTmuxEffortSupported) {
     return "headless: reasoning effort is not supported by opencode in tmux mode and was ignored\n";
   }
-  if (agent === "gemini" || agent === "antigravity") {
-    return `headless: reasoning effort is not supported by ${agent} and was ignored\n`;
+  if (agent === "gemini") {
+    return "headless: reasoning effort is not supported by gemini and was ignored\n";
   }
   return undefined;
 }

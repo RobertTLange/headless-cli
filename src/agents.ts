@@ -240,6 +240,10 @@ function antigravityCommand(env: Env): string {
   return env.ANTIGRAVITY_CLI_BIN || env.AGY_CLI_BIN || "agy";
 }
 
+function withAntigravityEffort(args: string[], effort: ReasoningEffort | undefined): string[] {
+  return effort ? [...args, "--effort", effort] : args;
+}
+
 function withAntigravityAllow(args: string[], allow: AllowMode | undefined): string[] {
   if (allow === "read-only") {
     return [...args, "--mode", "plan", "--sandbox"];
@@ -248,7 +252,7 @@ function withAntigravityAllow(args: string[], allow: AllowMode | undefined): str
 }
 
 function buildAntigravity(options: BuildOptions, env: Env): BuiltCommand {
-  const args = withModel([], options.model);
+  const args = withAntigravityEffort(withModel([], options.model), options.reasoningEffort);
   args.push("-p", options.prompt);
   if (options.timeoutSeconds !== undefined) {
     args.push("--print-timeout", `${options.timeoutSeconds}s`);
@@ -263,7 +267,10 @@ function buildAntigravity(options: BuildOptions, env: Env): BuiltCommand {
 }
 
 function buildInteractiveAntigravity(options: BuildOptions, env: Env): BuiltCommand {
-  const args = withAntigravityAllow(withModel([], options.model), options.allow);
+  const args = withAntigravityAllow(
+    withAntigravityEffort(withModel([], options.model), options.reasoningEffort),
+    options.allow,
+  );
   if (options.sessionMode === "resume" && options.sessionId) {
     args.push("--conversation", options.sessionId);
   } else if (options.sessionMode === "resume") {
