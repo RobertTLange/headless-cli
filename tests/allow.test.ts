@@ -71,7 +71,7 @@ test("builds read-only commands for supported agents", () => {
 
   assert.deepEqual(buildAgentCommand("antigravity", { prompt: "hello", allow: "read-only", workDir: "/work" }, {}), {
     command: "agy",
-    args: ["-p", "hello", "--sandbox"],
+    args: ["-p", "hello", "--mode", "plan", "--sandbox"],
   });
 
   assert.deepEqual(buildAgentCommand("opencode", { prompt: "hello", allow: "read-only" }, {}), {
@@ -205,7 +205,7 @@ test("builds read-only interactive commands for tmux mode", () => {
   });
   assert.deepEqual(buildInteractiveAgentCommand("antigravity", { prompt: "hello", allow: "read-only" }, {}), {
     command: "agy",
-    args: ["--sandbox"],
+    args: ["--mode", "plan", "--sandbox"],
   });
   assert.deepEqual(buildInteractiveAgentCommand("opencode", { prompt: "hello", allow: "read-only" }, {}), {
     command: "opencode",
@@ -445,7 +445,7 @@ test("CLI Antigravity tmux print-command includes allow mode flags", async () =>
   });
 
   assert.equal(code, 0);
-  assert.match(stdout.join(""), /agy --sandbox/);
+  assert.match(stdout.join(""), /agy --mode plan --sandbox/);
 });
 
 test("CLI execution passes command environment overrides", async () => {

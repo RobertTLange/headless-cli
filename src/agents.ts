@@ -242,7 +242,7 @@ function antigravityCommand(env: Env): string {
 
 function withAntigravityAllow(args: string[], allow: AllowMode | undefined): string[] {
   if (allow === "read-only") {
-    return [...args, "--sandbox"];
+    return [...args, "--mode", "plan", "--sandbox"];
   }
   return allow === "yolo" || allow === undefined ? [...args, "--dangerously-skip-permissions"] : args;
 }

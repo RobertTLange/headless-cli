@@ -207,7 +207,7 @@ test("builds Antigravity command with binary override and sandboxed read-only mo
     }),
     {
       command: "/opt/agy",
-      args: ["-p", "review", "--sandbox"],
+      args: ["-p", "review", "--mode", "plan", "--sandbox"],
     },
   );
 });
