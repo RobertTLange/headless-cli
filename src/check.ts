@@ -138,10 +138,22 @@ const oauthPathsByAgent: Record<AgentName, string[]> = {
   pi: [".pi/agent/auth.json"],
 };
 
+function antigravityOauthExists(env: Env): boolean {
+  const configuredDir = env.ANTIGRAVITY_HOME?.trim() || env.AGY_HOME?.trim();
+  if (configuredDir) {
+    return pathExists(join(configuredDir, "antigravity-oauth-token"));
+  }
+  return homePathExists(env, ".gemini/antigravity-cli/antigravity-oauth-token");
+}
+
 function detectAuth(agent: AgentName, env: Env, defaults: AgentDefaults): AuthLabel {
   const hasApi = hasApiAuth(agent, env, defaults);
   const hasOauth =
-    (agent === "claude" ? claudeOauthExists(env) : oauthEnvNamesByAgent[agent].some((name) => Boolean(env[name]))) ||
+    (agent === "claude"
+      ? claudeOauthExists(env)
+      : agent === "antigravity"
+        ? antigravityOauthExists(env)
+        : oauthEnvNamesByAgent[agent].some((name) => Boolean(env[name]))) ||
     oauthPathsByAgent[agent].some((relPath) => homePathExists(env, relPath));
 
   if (hasApi && hasOauth) return "api+oauth";
@@ -165,16 +177,20 @@ function piUsesAwsProvider(env: Env, modelSpec: string | undefined): boolean {
   return normalized === "aws" || normalized?.startsWith("aws-") === true || normalized?.includes("bedrock") === true;
 }
 
-function homePathExists(env: Env, relPath: string): boolean {
-  if (!env.HOME) {
-    return false;
-  }
+function pathExists(targetPath: string): boolean {
   try {
-    statSync(join(env.HOME, relPath));
+    statSync(targetPath);
     return true;
   } catch {
     return false;
   }
+}
+
+function homePathExists(env: Env, relPath: string): boolean {
+  if (!env.HOME) {
+    return false;
+  }
+  return pathExists(join(env.HOME, relPath));
 }
 
 const versionTimeoutMs = 5000;

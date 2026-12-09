@@ -300,6 +300,45 @@ test("CLI --check reports OAuth auth from local seed files", async () => {
   }
 });
 
+test("CLI --check reports Antigravity OAuth auth from token file and respects ANTIGRAVITY_HOME", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "headless-test-"));
+  try {
+    const home = join(dir, "home");
+    const defaultDir = join(home, ".gemini", "antigravity-cli");
+    mkdirSync(defaultDir, { recursive: true });
+    writeFileSync(join(defaultDir, "antigravity-oauth-token"), "token\n");
+
+    const defaultStdout: string[] = [];
+    const defaultCode = await runCli(["--check"], {
+      env: { HOME: home, PATH: join(dir, "bin") },
+      stdout: (text) => defaultStdout.push(text),
+    });
+    assert.equal(defaultCode, 0);
+    assert.match(defaultStdout.join(""), /^\| antigravity\s+\| ✗\s+\| oauth\s+\| -\s+\| -\s+\| -\s+\|$/m);
+
+    const customDir = join(dir, "custom-agy");
+    mkdirSync(customDir, { recursive: true });
+    const emptyOverrideStdout: string[] = [];
+    const emptyOverrideCode = await runCli(["--check"], {
+      env: { HOME: home, ANTIGRAVITY_HOME: customDir, PATH: join(dir, "bin") },
+      stdout: (text) => emptyOverrideStdout.push(text),
+    });
+    assert.equal(emptyOverrideCode, 0);
+    assert.match(emptyOverrideStdout.join(""), /^\| antigravity\s+\| ✗\s+\| -\s+\| -\s+\| -\s+\| -\s+\|$/m);
+
+    writeFileSync(join(customDir, "antigravity-oauth-token"), "token\n");
+    const overrideStdout: string[] = [];
+    const overrideCode = await runCli(["--check"], {
+      env: { HOME: home, AGY_HOME: customDir, PATH: join(dir, "bin") },
+      stdout: (text) => overrideStdout.push(text),
+    });
+    assert.equal(overrideCode, 0);
+    assert.match(overrideStdout.join(""), /^\| antigravity\s+\| ✗\s+\| oauth\s+\| -\s+\| -\s+\| -\s+\|$/m);
+  } finally {
+    rmSync(dir, { force: true, recursive: true });
+  }
+});
+
 test("CLI --check reports combined Claude API and OAuth auth", async () => {
   const dir = mkdtempSync(join(tmpdir(), "headless-test-"));
   try {
