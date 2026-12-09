@@ -71,7 +71,7 @@ test("builds read-only commands for supported agents", () => {
 
   assert.deepEqual(buildAgentCommand("antigravity", { prompt: "hello", allow: "read-only", workDir: "/work" }, {}), {
     command: "agy",
-    args: ["-p", "hello", "--mode", "plan", "--sandbox"],
+    args: ["-p", "hello", "--output-format", "stream-json", "--mode", "plan", "--sandbox"],
   });
 
   assert.deepEqual(buildAgentCommand("opencode", { prompt: "hello", allow: "read-only" }, {}), {
@@ -144,6 +144,8 @@ test("builds explicit yolo commands for supported agents", () => {
   assert.deepEqual(buildAgentCommand("antigravity", { prompt: "hello", allow: "yolo", workDir: "/work" }, {}).args, [
     "-p",
     "hello",
+    "--output-format",
+    "stream-json",
     "--dangerously-skip-permissions",
   ]);
   assert.deepEqual(buildAgentCommand("opencode", { prompt: "hello", allow: "yolo" }, {}).args, [
@@ -406,7 +408,7 @@ test("CLI forwards reasoning effort to Antigravity without warning", async () =>
   });
 
   assert.equal(code, 0);
-  assert.match(stdout.join(""), /^agy --effort high -p hello --dangerously-skip-permissions\n$/);
+  assert.match(stdout.join(""), /^agy --effort high -p hello --output-format stream-json --dangerously-skip-permissions\n$/);
   assert.equal(stderr.join(""), "");
 });
 

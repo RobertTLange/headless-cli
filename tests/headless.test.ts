@@ -192,6 +192,8 @@ test("builds Antigravity one-shot command", () => {
         "gemini-model",
         "-p",
         "hello",
+        "--output-format",
+        "stream-json",
         "--print-timeout",
         "900s",
         "--dangerously-skip-permissions",
@@ -207,7 +209,7 @@ test("builds Antigravity command with binary override and sandboxed read-only mo
     }),
     {
       command: "/opt/agy",
-      args: ["-p", "review", "--mode", "plan", "--sandbox"],
+      args: ["-p", "review", "--output-format", "stream-json", "--mode", "plan", "--sandbox"],
     },
   );
 });
@@ -803,7 +805,10 @@ test("CLI passes Antigravity model selection through to agy", async () => {
     });
 
     assert.equal(code, 0);
-    assert.match(stdout.join(""), /^agy --model gemini-pro -p hello --dangerously-skip-permissions\n$/);
+    assert.match(
+      stdout.join(""),
+      /^agy --model gemini-pro -p hello --output-format stream-json --dangerously-skip-permissions\n$/,
+    );
   } finally {
     rmSync(dir, { force: true, recursive: true });
   }
@@ -3053,7 +3058,7 @@ test("CLI forwards the effective Modal timeout to Antigravity", async () => {
       assert.match(
         stdout.join(""),
         new RegExp(
-          `--timeout ${expectedTimeoutSeconds} .* -- agy -p hello --print-timeout ${expectedTimeoutSeconds}s `,
+          `--timeout ${expectedTimeoutSeconds} .* -- agy -p hello --output-format stream-json --print-timeout ${expectedTimeoutSeconds}s `,
         ),
       );
     }
