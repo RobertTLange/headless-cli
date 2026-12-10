@@ -326,16 +326,46 @@ export function claudeCommand(env: Env): string {
   return "claude";
 }
 
+const MAX_CLAUDE_CONFIG_BYTES = 1024 * 1024;
+
+function claudeConfigHasOauthAccount(path: string): boolean {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size === 0 || stat.size > MAX_CLAUDE_CONFIG_BYTES) return false;
+    const buffer = Buffer.alloc(stat.size);
+    let offset = 0;
+    while (offset < buffer.length) {
+      const bytesRead = readSync(fd, buffer, offset, buffer.length - offset, null);
+      if (bytesRead === 0) break;
+      offset += bytesRead;
+    }
+    const parsed = JSON.parse(buffer.subarray(0, offset).toString("utf8")) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+    const account = (parsed as Record<string, unknown>).oauthAccount;
+    return Boolean(account && typeof account === "object" && !Array.isArray(account) && Object.keys(account).length > 0);
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
 export function claudeOauthExists(env: Env): boolean {
   if (env.CLAUDE_CODE_OAUTH_TOKEN) return true;
   if (env.CLAUDE_CONFIG_DIR) {
-    return fileExists(join(env.CLAUDE_CONFIG_DIR, ".credentials.json")) || fileExists(join(env.CLAUDE_CONFIG_DIR, "auth.json"));
+    return (
+      fileExists(join(env.CLAUDE_CONFIG_DIR, ".credentials.json")) ||
+      fileExists(join(env.CLAUDE_CONFIG_DIR, "auth.json")) ||
+      claudeConfigHasOauthAccount(join(env.CLAUDE_CONFIG_DIR, ".claude.json"))
+    );
   }
   if (!env.HOME) return false;
   return (
-    fileExists(join(env.HOME, ".claude.json")) ||
     fileExists(join(env.HOME, ".claude", ".credentials.json")) ||
-    fileExists(join(env.HOME, ".claude", "auth.json"))
+    fileExists(join(env.HOME, ".claude", "auth.json")) ||
+    claudeConfigHasOauthAccount(join(env.HOME, ".claude.json"))
   );
 }
 

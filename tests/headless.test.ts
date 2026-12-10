@@ -673,7 +673,7 @@ test("allows explicit Claude binary overrides", () => {
 
 test("removes inherited Anthropic API key when Claude OAuth is available", () => {
   const home = mkdtempSync(join(tmpdir(), "headless-claude-oauth-"));
-  writeFileSync(join(home, ".claude.json"), "{}\n");
+  writeFileSync(join(home, ".claude.json"), JSON.stringify({ oauthAccount: { accountUuid: "acct-1" } }) + "\n");
 
   try {
     assert.deepEqual(
@@ -689,9 +689,34 @@ test("removes inherited Anthropic API key when Claude OAuth is available", () =>
   }
 });
 
+test("keeps inherited Anthropic API key when .claude.json has only state/cache and no oauthAccount", () => {
+  const home = mkdtempSync(join(tmpdir(), "headless-claude-state-only-"));
+  writeFileSync(
+    join(home, ".claude.json"),
+    JSON.stringify({
+      firstStartTime: "2026-12-10T00:00:00.000Z",
+      machineID: "abc",
+      cachedGrowthBookFeatures: { flag: true },
+    }) + "\n",
+  );
+
+  try {
+    assert.equal(
+      buildAgentCommand("claude", { prompt: "hello" }, { ANTHROPIC_API_KEY: "sk-api", HOME: home }).env,
+      undefined,
+    );
+    assert.equal(
+      buildInteractiveAgentCommand("claude", { prompt: "hello" }, { ANTHROPIC_API_KEY: "sk-api", HOME: home }).env,
+      undefined,
+    );
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test("keeps inherited Anthropic API key when Claude API auth is explicit", () => {
   const home = mkdtempSync(join(tmpdir(), "headless-claude-api-"));
-  writeFileSync(join(home, ".claude.json"), "{}\n");
+  writeFileSync(join(home, ".claude.json"), JSON.stringify({ oauthAccount: { accountUuid: "acct-1" } }) + "\n");
 
   try {
     assert.equal(
@@ -3697,7 +3722,7 @@ test("CLI Claude execution prefers OAuth over inherited Anthropic API key", asyn
     const binDir = join(dir, "bin");
     const captureFile = join(dir, "env.json");
     mkdirSync(home, { recursive: true });
-    writeFileSync(join(home, ".claude.json"), "{}\n");
+    writeFileSync(join(home, ".claude.json"), JSON.stringify({ oauthAccount: { accountUuid: "acct-1" } }) + "\n");
     await import("node:fs/promises").then(async ({ chmod, mkdir, writeFile }) => {
       await mkdir(binDir);
       const binary = join(binDir, "claude");
