@@ -2,6 +2,7 @@
 
 ## TBD
 
+- Added OpenCode v2 support alongside OpenCode v1: auto-detects the installed `opencode` major version (overrideable via `HEADLESS_OPENCODE_VERSION=1|2`), maps reasoning effort to `provider/model#variant`, uses `--auto` and `--standalone` with native v2 read-only `permissions` rules, adapts interactive/`--tmux` launches to v2 CLI flags, ignores non-fatal v2 `retry` events while formatting typed v2 errors, strips `#variant` during usage pricing lookups, and reads both v2 (`session_v2`, `session_message`, `session_part`) and legacy v1 SQLite tables across `OPENCODE_DB`, `OPENCODE_DATA_HOME`, and `XDG_DATA_HOME`.
 - Added `--exec-wrapper <cmd>` and `HEADLESS_EXEC_WRAPPER` to wrap local agent execution in containment tools such as `bwrap`, `firejail`, or custom scripts across one-shot runs, `--tmux`, `run message`, `cron add`, and the Python SDK (`exec_wrapper`), failing closed when combined with `--docker` or `--modal` (#37, #38).
 - Unified agent binary resolution and added missing per-agent overrides for Codex (`CODEX_CLI_BIN`/`CODEX_BIN`), Gemini (`GEMINI_CLI_BIN`/`GEMINI_BIN`), and OpenCode (`OPENCODE_CLI_BIN`/`OPENCODE_BIN`) (#37, #38).
 - Fixed Windows node-lock owner identity probing to use `[System.Diagnostics.Process]::GetProcessById` instead of cold-starting WMI/CIM, avoiding slow runner timeouts (#38).
