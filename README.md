@@ -238,7 +238,7 @@ headless cron kill inbox-triage
 headless cron rm inbox-triage --force
 ```
 
-Cron jobs accept detached-safe one-shot options such as `--model`, Codex-only `--profile`, `--fast` (Codex and Claude only), `--reasoning-effort`, `--allow` (`none` for local Claude/Codex without `--profile`, `--docker`, or `--modal`), `--work-dir`, `--docker`, `--modal`, `--timeout`, `--json`, `--debug`, and `--usage`. Interactive tmux/session/run-management flags and `--output-schema` are intentionally rejected for scheduled jobs.
+Cron jobs accept detached-safe one-shot options such as `--model`, Codex-only `--profile`, `--fast` (Codex and Claude only), `--reasoning-effort`, `--allow` (`none` for local Claude/Codex without `--profile`, `--docker`, or `--modal`), `--work-dir`, `--exec-wrapper`, `--docker`, `--modal`, `--timeout`, `--json`, `--debug`, and `--usage`. Interactive tmux/session/run-management flags and `--output-schema` are intentionally rejected for scheduled jobs.
 
 ## Multi-Agent Orchestration
 
@@ -258,11 +258,11 @@ Roles include `orchestrator`, `explorer`, `worker`, and `reviewer`. Team specs a
 | Agent | Install | Binary used by Headless |
 | --- | --- | --- |
 | [Antigravity CLI](https://antigravity.google/docs/cli-overview) | Follow Google's [CLI install docs](https://antigravity.google/docs/cli-getting-started); the upstream installer runs a shell script from `antigravity.google` | `agy`, or set `ANTIGRAVITY_CLI_BIN` / `AGY_CLI_BIN` |
-| [Codex](https://developers.openai.com/codex/cli/reference) | `npm install -g @openai/codex` | `codex` |
-| [Claude Code](https://code.claude.com/docs/en/cli-reference) | `npm install -g @anthropic-ai/claude-code` | `claude` |
+| [Codex](https://developers.openai.com/codex/cli/reference) | `npm install -g @openai/codex` | `codex`, or set `CODEX_CLI_BIN` / `CODEX_BIN` |
+| [Claude Code](https://code.claude.com/docs/en/cli-reference) | `npm install -g @anthropic-ai/claude-code` | `claude`, or set `CLAUDE_CODE_BIN` / `CLAUDE_BIN` |
 | [Cursor](https://cursor.com/docs/cli/headless) | `curl https://cursor.com/install -fsS \| bash` | `agent`, or set `CURSOR_CLI_BIN=cursor-agent` |
-| [Gemini CLI](https://geminicli.com/docs/cli/cli-reference/) | `npm install -g @google/gemini-cli` | `gemini` |
-| [OpenCode](https://opencode.ai/docs/cli/) | `curl -fsSL https://opencode.ai/install \| bash` or `npm install -g opencode-ai` | `opencode` |
+| [Gemini CLI](https://geminicli.com/docs/cli/cli-reference/) | `npm install -g @google/gemini-cli` | `gemini`, or set `GEMINI_CLI_BIN` / `GEMINI_BIN` |
+| [OpenCode](https://opencode.ai/docs/cli/) | `curl -fsSL https://opencode.ai/install \| bash` or `npm install -g opencode-ai` | `opencode`, or set `OPENCODE_CLI_BIN` / `OPENCODE_BIN` |
 | [Pi](https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/docs/rpc.md) | `npm install -g @mariozechner/pi-coding-agent` | `pi`, or set `PI_CODING_AGENT_BIN` |
 | [ACP](https://agentclientprotocol.com/) | Use `--acp-agent <id>` to resolve from the ACP registry, or `--acp-command <cmd>` for a custom ACP server | `headless acp-client ...` adapter |
 
