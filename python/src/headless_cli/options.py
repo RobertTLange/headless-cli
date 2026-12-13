@@ -36,6 +36,7 @@ def build_run_args(
     depends_on: Sequence[str] | None = None,
     team: Sequence[str] | None = None,
     work_dir: str | PathLike[str] | None = None,
+    exec_wrapper: str | None = None,
     docker: bool = False,
     docker_image: str | None = None,
     docker_args: Sequence[str] | None = None,
@@ -85,6 +86,7 @@ def build_run_args(
     append_many(args, "--depends-on", depends_on)
     append_many(args, "--team", team)
     append_value(args, "--work-dir", work_dir)
+    append_value(args, "--exec-wrapper", exec_wrapper)
     if docker:
         args.append("--docker")
     append_value(args, "--docker-image", docker_image)

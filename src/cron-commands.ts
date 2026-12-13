@@ -19,6 +19,7 @@ import {
   type CronJobRecord,
 } from "./cron.js";
 import { supportsAllowNone } from "./agents.js";
+import { parseExecWrapper } from "./exec-wrapper.js";
 import { quoteCommand } from "./shell.js";
 import { renderSdkResult, type SdkFormat } from "./sdk.js";
 import type { AgentName, AllowMode, Env, ReasoningEffort } from "./types.js";
@@ -39,6 +40,7 @@ export interface CronCommandInput {
   reasoningEffort?: ReasoningEffort;
   allow?: AllowMode;
   workDir?: string;
+  execWrapper?: string;
   docker: boolean;
   dockerImage?: string;
   dockerArgs: string[];
@@ -89,6 +91,12 @@ async function cronAdd(input: CronCommandInput, handlers: CronCommandHandlers): 
   }
   if (input.profile !== undefined && input.agent !== "codex") {
     throw new Error("--profile is supported only by codex");
+  }
+  if (input.execWrapper !== undefined) {
+    parseExecWrapper(input.execWrapper, "flag");
+    if (input.docker || input.modal) {
+      throw new Error("--exec-wrapper cannot be used with --docker or --modal");
+    }
   }
   if (input.allow === "none") {
     if (!supportsAllowNone(input.agent)) {
@@ -281,6 +289,7 @@ function redactScheduledArgs(args: string[]): string[] {
     "--prompt-file",
     "--work-dir",
     "-C",
+    "--exec-wrapper",
     "--docker-arg",
     "--docker-env",
     "--modal-env",
@@ -376,6 +385,7 @@ function buildScheduledArgs(input: CronCommandInput): string[] {
   if (input.reasoningEffort !== undefined) args.push("--reasoning-effort", input.reasoningEffort);
   if (input.allow !== undefined) args.push("--allow", input.allow);
   if (input.workDir !== undefined) args.push("--work-dir", input.workDir);
+  if (input.execWrapper !== undefined) args.push("--exec-wrapper", input.execWrapper);
   if (input.docker) args.push("--docker");
   if (input.dockerImage !== undefined) args.push("--docker-image", input.dockerImage);
   for (const value of input.dockerArgs) args.push("--docker-arg", value);

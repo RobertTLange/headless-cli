@@ -128,6 +128,48 @@ def test_async_run_forwards_fast_mode(fake_headless: tuple[Path, Path]) -> None:
     asyncio.run(exercise())
 
 
+def test_async_run_and_cron_forward_exec_wrapper(
+    fake_headless: tuple[Path, Path],
+) -> None:
+    binary, record = fake_headless
+    client = AsyncHeadless(binary=binary, env={"FAKE_HEADLESS_RECORD": str(record)})
+
+    async def exercise() -> None:
+        result = await client.run(
+            "opencode",
+            prompt="hello",
+            exec_wrapper="bwrap --ro-bind / / --",
+        )
+        assert result.final_message == "final answer"
+        assert read_record(record)["argv"] == [
+            "opencode",
+            "--exec-wrapper",
+            "bwrap --ro-bind / / --",
+            "--sdk-format",
+            "json",
+        ]
+
+        await client.cron.add(
+            "opencode",
+            every="1h",
+            exec_wrapper="/opt/bwrap-wrap",
+            prompt="check",
+        )
+        assert read_record(record)["argv"] == [
+            "cron",
+            "add",
+            "opencode",
+            "--every",
+            "1h",
+            "--prompt",
+            "check",
+            "--exec-wrapper",
+            "/opt/bwrap-wrap",
+        ]
+
+    asyncio.run(exercise())
+
+
 def test_async_run_and_cron_forward_tool_free_and_output_schema(
     fake_headless: tuple[Path, Path],
 ) -> None:

@@ -125,6 +125,45 @@ def test_run_and_cron_forward_tool_free_and_output_schema(
     ]
 
 
+def test_run_and_cron_forward_exec_wrapper(
+    fake_headless: tuple[Path, Path],
+) -> None:
+    binary, record = fake_headless
+    client = Headless(binary=binary, env={"FAKE_HEADLESS_RECORD": str(record)})
+
+    result = client.run(
+        "opencode",
+        prompt="hello",
+        exec_wrapper="bwrap --ro-bind / / --",
+    )
+    assert result.final_message == "final answer"
+    assert read_record(record)["argv"] == [
+        "opencode",
+        "--exec-wrapper",
+        "bwrap --ro-bind / / --",
+        "--sdk-format",
+        "json",
+    ]
+
+    client.cron.add(
+        "opencode",
+        every="1h",
+        exec_wrapper="/opt/bwrap-wrap",
+        prompt="check",
+    )
+    assert read_record(record)["argv"] == [
+        "cron",
+        "add",
+        "opencode",
+        "--every",
+        "1h",
+        "--prompt",
+        "check",
+        "--exec-wrapper",
+        "/opt/bwrap-wrap",
+    ]
+
+
 def test_run_supports_prompt_file_acp_modal_and_print_command(
     fake_headless: tuple[Path, Path],
 ) -> None:

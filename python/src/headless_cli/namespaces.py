@@ -166,6 +166,7 @@ class Cron:
         reasoning_effort: ReasoningEffort | None = None,
         allow: AllowMode | None = None,
         work_dir: str | PathLike[str] | None = None,
+        exec_wrapper: str | None = None,
         docker: bool = False,
         docker_image: str | None = None,
         docker_args: Sequence[str] | None = None,
@@ -198,6 +199,7 @@ class Cron:
         append_value(args, "--reasoning-effort", reasoning_effort)
         append_value(args, "--allow", allow)
         append_value(args, "--work-dir", work_dir)
+        append_value(args, "--exec-wrapper", exec_wrapper)
         if docker:
             args.append("--docker")
         append_value(args, "--docker-image", docker_image)

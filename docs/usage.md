@@ -145,7 +145,7 @@ headless cron rm inbox-triage --force
 
 Paused jobs do not schedule new executions. `kill` terminates the active execution if present, clears pending work, and disables the job. `rm` refuses to delete a job with an active execution unless `--force` is set.
 
-Cron jobs accept detached-safe one-shot options: `--model`, Codex-only `--profile`, `--fast` (Codex and Claude only), `--reasoning-effort`, `--allow` (`none` is limited to local Claude and Codex jobs without `--profile`, `--docker`, or `--modal`), `--work-dir`, Docker and Modal options, `--timeout`, `--json`, `--debug`, and `--usage`. Interactive options such as `--tmux`, `--wait`, `--delete`, `--session`, `--output-schema`, and run-management flags are rejected for scheduled jobs.
+Cron jobs accept detached-safe one-shot options: `--model`, Codex-only `--profile`, `--fast` (Codex and Claude only), `--reasoning-effort`, `--allow` (`none` is limited to local Claude and Codex jobs without `--profile`, `--docker`, or `--modal`), `--work-dir`, `--exec-wrapper`, Docker and Modal options, `--timeout`, `--json`, `--debug`, and `--usage`. Interactive options such as `--tmux`, `--wait`, `--delete`, `--session`, `--output-schema`, and run-management flags are rejected for scheduled jobs.
 
 If a job's next tick arrives while that job is still running, Headless records one pending execution. Further ticks keep the pending flag true instead of creating an unbounded backlog. When the active execution exits, the daemon immediately starts the single pending execution.
 
@@ -234,7 +234,42 @@ Use `--modal-env NAME` to pass one host environment variable, `--modal-env NAME=
 
 Modal mode requires a git workdir. By default, it uploads tracked and untracked non-ignored git files, without `.git`. Pass `--modal-include-git` when the remote agent needs repository metadata. Ignored files remain excluded. If a local file changes while the sandbox is running, Headless skips that path during sync-back and reports the conflict instead of overwriting local edits.
 
-Modal mode is only for one-shot headless execution. It cannot be combined with `--docker`, `--tmux`, `send`, `rename`, or `--list`.
+Modal mode is only for one-shot headless execution. It cannot be combined with `--docker`, `--exec-wrapper`, `--tmux`, `send`, `rename`, or `--list`.
+
+## Local Execution Wrappers (Bubblewrap, Firejail, Custom Shims)
+
+Use `--exec-wrapper <command>` or `HEADLESS_EXEC_WRAPPER` to wrap local agent execution in a sandbox or helper such as `bwrap`, `firejail`, or a custom wrapper script. Headless splits the wrapper string into arguments and prefixes the resolved agent command (`<wrapper...> <agent-bin> <agent-args...>`), preserving working directory, stdin (`--prompt-file`), stdout/stderr streaming, and command environment variables.
+
+```bash
+# Wrap a single run inline with bubblewrap
+headless opencode --work-dir /path/to/repo --prompt-file task.md \
+  --exec-wrapper "bwrap --ro-bind / / --dev /dev --proc /proc --bind /path/to/repo /path/to/repo --"
+
+# Or reuse one wrapper script across all agents in an eval loop
+HEADLESS_EXEC_WRAPPER=/path/to/bwrap-wrapper headless opencode --prompt-file task.md
+HEADLESS_EXEC_WRAPPER=/path/to/bwrap-wrapper headless codex --prompt-file task.md
+```
+
+Example `/path/to/bwrap-wrapper` (executable):
+
+```sh
+#!/bin/sh
+set -eu
+exec bwrap \
+  --unshare-pid --die-with-parent \
+  --ro-bind / / \
+  --dev /dev --proc /proc --tmpfs /tmp \
+  --bind "$PWD" "$PWD" \
+  --chdir "$PWD" \
+  -- "$@"
+```
+
+Notes:
+- `--exec-wrapper` overrides `HEADLESS_EXEC_WRAPPER`. Set `HEADLESS_EXEC_WRAPPER=""` to disable an exported wrapper for one run.
+- `--exec-wrapper` and `HEADLESS_EXEC_WRAPPER` cannot be combined with `--docker` or `--modal`.
+- Non-execution commands such as `--check`, `--list`, and `docker doctor` ignore `HEADLESS_EXEC_WRAPPER`.
+- If your wrapper isolates `$HOME` or bind-mounts a restricted filesystem, ensure the wrapper exposes any agent credentials, runtime toolchains, `--output-schema` file, or session directories required by the run.
+- For per-agent binary overrides (such as pointing a single harness at a custom binary or shim), set `CODEX_CLI_BIN` / `CODEX_BIN`, `CLAUDE_CODE_BIN` / `CLAUDE_BIN`, `GEMINI_CLI_BIN` / `GEMINI_BIN`, `OPENCODE_CLI_BIN` / `OPENCODE_BIN`, `ANTIGRAVITY_CLI_BIN` / `AGY_CLI_BIN`, `CURSOR_CLI_BIN`, or `PI_CODING_AGENT_BIN`.
 
 ## User Defaults
 
@@ -307,6 +342,7 @@ Options:
 - `--acp-registry`: with `--acp-agent`, use a custom ACP registry URL.
 - `--acp-registry-file`: with `--acp-agent`, read registry JSON from a local file.
 - `--work-dir`, `-C`: run the agent from a specific working directory.
+- `--exec-wrapper <cmd>`: wrap local agent execution (for example `bwrap ... --` or a wrapper script); overrides `HEADLESS_EXEC_WRAPPER`.
 - `--docker`: run the agent inside Docker; add `--session` for a durable multi-turn container home.
 - `--modal`: run the agent in a Modal CPU sandbox for one-shot headless execution.
 - `--timeout <s>`: stop one-shot local, Docker, Modal, or `--tmux --wait` execution after the given number of seconds. For Antigravity one-shot runs, Headless also forwards this budget to `agy --print-timeout`.
@@ -333,13 +369,18 @@ See [orchestration.md](orchestration.md) for `--role`, `--run`, `--node`, `--tea
 ## Environment
 
 - `ANTIGRAVITY_CLI_BIN`, `AGY_CLI_BIN`: Antigravity CLI binary override. Defaults to `agy`.
+- `CLAUDE_CODE_BIN`, `CLAUDE_BIN`: Claude Code CLI binary override. Defaults to `~/.local/bin/claude` when present or `claude`.
+- `CODEX_CLI_BIN`, `CODEX_BIN`: Codex CLI binary override. Defaults to `codex`.
 - `CODEX_MODEL`: Codex model override when `--model` is omitted.
 - `CURSOR_CLI_BIN`: Cursor CLI binary override. Defaults to `agent`.
 - `CURSOR_API_KEY`: passed to Cursor as `--api-key`.
+- `GEMINI_CLI_BIN`, `GEMINI_BIN`: Gemini CLI binary override. Defaults to `gemini`.
+- `OPENCODE_CLI_BIN`, `OPENCODE_BIN`: OpenCode CLI binary override. Defaults to `opencode`.
 - `PI_CODING_AGENT_BIN`: Pi CLI binary override. Defaults to `pi`.
 - `PI_CODING_AGENT_PROVIDER`: Pi provider override used when the Pi model value does not include `provider/model`.
 - `PI_CODING_AGENT_MODEL`: Pi model override when `--model` is omitted. Accepts `provider/model` or a bare model paired with `PI_CODING_AGENT_PROVIDER`.
 - `PI_CODING_AGENT_MODELS`: passed to Pi as `--models`.
+- `HEADLESS_EXEC_WRAPPER`: local execution wrapper command prefix (for example `bwrap ... --` or `/path/to/wrapper`), overridden by `--exec-wrapper`. Set to an empty string to disable.
 - `HEADLESS_ACP_AGENT`: ACP registry id or name to resolve when running `headless acp`.
 - `HEADLESS_ACP_COMMAND`: custom ACP server command, for example `atlas alta agent run`.
 - `HEADLESS_ACP_REGISTRY_URL`: ACP registry URL override.
