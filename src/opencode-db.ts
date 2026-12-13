@@ -205,7 +205,7 @@ export function queryOpencodeCompletionText(
       "and session_part.type = 'text'",
       "and session_message.type = 'assistant'",
       ...(Number.isFinite(startedAtMs) ? [`and session_part.time_created >= ${Math.floor(startedAtMs)}`] : []),
-      "order by coalesce(json_extract(session_part.data, '$.native.openai.phase'), json_extract(session_part.data, '$.metadata.openai.phase')) = 'final_answer' desc, session_message.seq desc, session_part.time_created desc, session_part.ordinal desc",
+      "order by case when coalesce(json_extract(session_part.data, '$.native.openai.phase'), json_extract(session_part.data, '$.metadata.openai.phase')) = 'final_answer' then 1 else 0 end desc, session_message.seq desc, session_part.time_created desc, session_part.ordinal desc",
       "limit 1;",
     ].join("\n");
     const v2Text = runSqlite(databasePath, v2Sql)?.trim() ?? "";
@@ -221,7 +221,7 @@ export function queryOpencodeCompletionText(
       "and json_extract(part.data, '$.type') = 'text'",
       "and json_extract(message.data, '$.role') = 'assistant'",
       ...(Number.isFinite(startedAtMs) ? [`and part.time_created >= ${Math.floor(startedAtMs)}`] : []),
-      "order by json_extract(part.data, '$.metadata.openai.phase') = 'final_answer' desc, part.time_created desc",
+      "order by case when json_extract(part.data, '$.metadata.openai.phase') = 'final_answer' then 1 else 0 end desc, part.time_created desc",
       "limit 1;",
     ].join("\n");
     return runSqlite(databasePath, v1Sql)?.trim() ?? "";
@@ -375,13 +375,23 @@ function readV2ActivityRecords(databasePath: string, quotedSession: string): Jso
 
     if (messageType === "idle") {
       const outcome = asString(messageData.outcome).trim().toLowerCase();
-      events.push({
-        type: "step-finish",
-        role: "assistant",
-        part: { type: "step-finish", reason: outcome === "succeeded" || !outcome ? "stop" : outcome },
-        message: { role: "assistant", stop_reason: "stop" },
-        timestamp: messageTimestamp,
-      });
+      if (outcome === "succeeded" || !outcome) {
+        events.push({
+          type: "step-finish",
+          role: "assistant",
+          part: { type: "step-finish", reason: "stop" },
+          message: { role: "assistant", stop_reason: "stop" },
+          timestamp: messageTimestamp,
+        });
+      } else {
+        events.push({
+          type: "idle",
+          role: "system",
+          status: outcome,
+          message: { role: "system", status: outcome },
+          timestamp: messageTimestamp,
+        });
+      }
       continue;
     }
 

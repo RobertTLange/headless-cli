@@ -295,8 +295,12 @@ function isPassiveActivityEvent(event: NativeActivityEvent): boolean {
 function hasFinalAnswerMarker(record: Record<string, unknown>): boolean {
   const metadata = asJsonRecord(record.metadata);
   const openai = asJsonRecord(metadata.openai);
+  const native = asJsonRecord(record.native);
+  const nativeOpenai = asJsonRecord(native.openai);
   if (normalizeMarkerText(metadata.phase) === "final answer") return true;
   if (normalizeMarkerText(openai.phase) === "final answer") return true;
+  if (normalizeMarkerText(native.phase) === "final answer") return true;
+  if (normalizeMarkerText(nativeOpenai.phase) === "final answer") return true;
   for (const item of asArray(record.content)) {
     const itemRecord = asJsonRecord(item);
     if (normalizeMarkerText(itemRecord.phase) === "final answer") return true;

@@ -559,3 +559,59 @@ test(
     }
   },
 );
+
+test(
+  "OpenCode v2 SQLite handles failed idle outcomes, commentary vs unphased ordering, and native.openai.phase markers",
+  { skip: spawnSync("sqlite3", ["--version"]).status !== 0 },
+  () => {
+    const dir = mkdtempSync(join(tmpdir(), "headless-opencode-v2-edge-db-"));
+    try {
+      const workDir = join(dir, "workspace");
+      const xdgData = join(dir, "xdg-data");
+      const dbDir = join(xdgData, "opencode");
+      mkdirSync(workDir, { recursive: true });
+      mkdirSync(dbDir, { recursive: true });
+      const dbPath = join(dbDir, "opencode.db");
+      const now = Date.now();
+
+      const sql = [
+        "create table session_v2 (id text primary key, directory text not null, title text, time_created integer not null, time_updated integer not null);",
+        "create table session_message (id text primary key, session_id text not null, type text not null, seq integer not null, time_created integer not null, time_updated integer not null, data text not null);",
+        "create table session_part (message_id text not null, session_id text not null, ordinal integer not null, type text not null, call_id text, time_created integer not null, time_updated integer not null, data text not null, primary key (message_id, ordinal));",
+        // Case 1: failed idle turn must NOT be treated as terminal_done
+        `insert into session_v2 values ('ses_failed', '${workDir}', 'tag-failed', ${now - 500}, ${now});`,
+        `insert into session_message values ('msg_f_a', 'ses_failed', 'assistant', 1, ${now - 400}, ${now - 300}, '{"agent":"build"}');`,
+        `insert into session_part values ('msg_f_a', 'ses_failed', 0, 'text', null, ${now - 350}, ${now - 300}, '{"type":"text","text":"stale prior turn"}');`,
+        `insert into session_message values ('msg_f_idle', 'ses_failed', 'idle', 2, ${now - 100}, ${now - 100}, '{"outcome":"failed"}');`,
+        // Case 2: older 'commentary' phase must NOT outrank newer unphased (NULL) answer
+        `insert into session_v2 values ('ses_phase', '${workDir}', 'tag-phase', ${now - 500}, ${now});`,
+        `insert into session_message values ('msg_p_1', 'ses_phase', 'assistant', 1, ${now - 400}, ${now - 350}, '{"agent":"build"}');`,
+        `insert into session_part values ('msg_p_1', 'ses_phase', 0, 'text', null, ${now - 380}, ${now - 350}, '{"type":"text","text":"early commentary","native":{"openai":{"phase":"commentary"}}}');`,
+        `insert into session_message values ('msg_p_2', 'ses_phase', 'assistant', 2, ${now - 200}, ${now - 100}, '{"finish":"stop"}');`,
+        `insert into session_part values ('msg_p_2', 'ses_phase', 0, 'text', null, ${now - 150}, ${now - 100}, '{"type":"text","text":"newer unphased answer"}');`,
+        // Case 3: native.openai.phase = 'final_answer' alone marks terminal_done without idle/finish
+        `insert into session_v2 values ('ses_native_phase', '${workDir}', 'tag-native-phase', ${now - 500}, ${now});`,
+        `insert into session_message values ('msg_np_1', 'ses_native_phase', 'assistant', 1, ${now - 200}, ${now - 100}, '{"agent":"build"}');`,
+        `insert into session_part values ('msg_np_1', 'ses_native_phase', 0, 'text', null, ${now - 150}, ${now - 100}, '{"type":"text","text":"native phase final","native":{"openai":{"phase":"final_answer"}}}');`,
+      ].join("\n");
+      const created = spawnSync("sqlite3", [dbPath, sql], { encoding: "utf8" });
+      assert.equal(created.status, 0, created.stderr);
+
+      const env = { HOME: dir, XDG_DATA_HOME: xdgData };
+      const failedTranscript = resolveOpencodeTranscriptByTitle(workDir, env, "tag-failed");
+      const failedActivity = deriveNativeTranscriptActivity("opencode", failedTranscript, { nowMs: now + 100 });
+      assert.notEqual(failedActivity.reason, "terminal_done");
+
+      const phaseTranscript = resolveOpencodeTranscriptByTitle(workDir, env, "tag-phase");
+      assert.equal(indexNativeAssistantCompletion("opencode", phaseTranscript)?.message, "newer unphased answer");
+
+      const nativePhaseTranscript = resolveOpencodeTranscriptByTitle(workDir, env, "tag-native-phase");
+      const nativePhaseActivity = deriveNativeTranscriptActivity("opencode", nativePhaseTranscript, { nowMs: now + 100 });
+      assert.equal(nativePhaseActivity.status, "idle");
+      assert.equal(nativePhaseActivity.reason, "terminal_done");
+      assert.equal(nativePhaseActivity.message, "native phase final");
+    } finally {
+      rmSync(dir, { force: true, recursive: true });
+    }
+  },
+);
