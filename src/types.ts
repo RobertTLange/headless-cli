@@ -32,6 +32,8 @@ export interface BuildOptions {
   // Only one is set per launch, matching the agent's wait-resolution tier.
   sessionTitle?: string; // opencode `--title`
   sessionDir?: string; // pi `--session-dir`
+  // Resolved OpenCode major CLI version (1 or 2); auto-detected when omitted.
+  opencodeVersion?: 1 | 2;
 }
 
 // How `--tmux --wait` identifies the native transcript for a given harness

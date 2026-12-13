@@ -119,6 +119,7 @@ import {
 import { forceKillWindowsProcessTree } from "./process-tree.js";
 import { compactOversizedTraceLine } from "./relevant-trace.js";
 import { OpencodeUsageAccumulator } from "./opencode-usage.js";
+import { detectOpencodeMajorVersion, type OpencodeMajorVersion } from "./opencode-version.js";
 import { handleRunCommand as handleRunCommandImpl } from "./run-commands.js";
 import { handleCronCommand as handleCronCommandImpl, type CronCommand } from "./cron-commands.js";
 import { runCronDaemon } from "./cron.js";
@@ -1543,6 +1544,7 @@ function applySessionPlan(commandOptions: {
   outputSchemaJson?: string;
   fast?: boolean;
   reasoningEffort?: ReasoningEffort;
+  opencodeVersion?: OpencodeMajorVersion;
   timeoutSeconds?: number;
 }, plan: SessionPlan | undefined): typeof commandOptions & {
   sessionAlias?: string;
@@ -1669,7 +1671,7 @@ async function discoverNativeSessionId(
 
 async function newestGeminiSessionId(cwd: string | undefined, env: Env): Promise<string> {
   const result = await captureSimpleCommand(
-    { command: "gemini", args: ["--list-sessions", "--skip-trust"] },
+    { command: agentBinary("gemini", env), args: ["--list-sessions", "--skip-trust"] },
     cwd,
     env,
   );
@@ -1697,7 +1699,7 @@ function newestAntigravitySessionId(
 
 async function newestOpenCodeSessionId(cwd: string | undefined, env: Env): Promise<string> {
   const result = await captureSimpleCommand(
-    { command: "opencode", args: ["session", "list", "--format", "json", "--max-count", "20"] },
+    { command: agentBinary("opencode", env), args: ["session", "list", "--format", "json", "--max-count", "20"] },
     cwd,
     env,
   );
@@ -4375,6 +4377,16 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
     );
 
     const selectedAgent = parsed.agent;
+    let opencodeVersion: OpencodeMajorVersion | undefined;
+    if (selectedAgent === "opencode") {
+      try {
+        opencodeVersion = detectOpencodeMajorVersion(agentBinary("opencode", env), env, {
+          probeBinary: !parsed.docker && !parsed.modal,
+        });
+      } catch (error) {
+        throw toCliError(error);
+      }
+    }
     if (parsed.tmux) {
       const tmuxWaitWorkDir = cwd ?? process.cwd();
       const sessionName = parsed.sessionAlias
@@ -4467,6 +4479,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
         allow,
         fast,
         reasoningEffort: configuredDefaults.reasoningEffort,
+        opencodeVersion,
         ...(waitPlan?.identity ?? {}),
       };
       const tmuxCommand = wrapCommandWithExecWrapper(
@@ -4479,7 +4492,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
         parsed.agent,
         configuredDefaults.reasoningEffort,
         "tmux",
-        parsed.wait,
+        parsed.wait || opencodeVersion === 2,
       );
       if (reasoningWarning) {
         stderr(reasoningWarning);
@@ -4680,6 +4693,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
       outputSchemaFile: outputSchema?.file,
       outputSchemaJson: outputSchema?.json,
       fast, reasoningEffort: configuredDefaults.reasoningEffort,
+      opencodeVersion,
       timeoutSeconds: parsed.modal ? modalTimeoutSeconds : commandTimeoutSeconds,
     }, commandSessionPlan);
     const buildAttemptCommand = (attemptEnv: Env, options: BuildOptions): BuiltCommand => {

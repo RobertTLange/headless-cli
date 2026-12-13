@@ -15,6 +15,11 @@ import { delimiter, join } from "node:path";
 import { commandFromCustom, resolveAcpCommand } from "./acp.js";
 import { BUILTIN_AGENT_DEFAULTS } from "./config.js";
 import { validateCodexProfileName } from "./codex-profile.js";
+import {
+  detectOpencodeMajorVersion,
+  formatOpencodeModel,
+  type OpencodeMajorVersion,
+} from "./opencode-version.js";
 
 const agentOrder: AgentName[] = ["acp", "antigravity", "claude", "codex", "cursor", "gemini", "opencode", "pi"];
 const defaultClaudeModel = BUILTIN_AGENT_DEFAULTS.claude.model;
@@ -91,6 +96,18 @@ const opencodeReadOnlyConfig = JSON.stringify({
     codesearch: "allow",
     task: "deny",
   },
+});
+const opencodeV2ReadOnlyPermissions = [
+  { action: "read", resource: "*", effect: "allow" },
+  { action: "edit", resource: "*", effect: "deny" },
+  { action: "shell", resource: "*", effect: "deny" },
+  { action: "webfetch", resource: "*", effect: "allow" },
+  { action: "websearch", resource: "*", effect: "allow" },
+  { action: "codesearch", resource: "*", effect: "allow" },
+  { action: "subagent", resource: "*", effect: "deny" },
+];
+const opencodeV2ReadOnlyConfig = JSON.stringify({
+  permissions: opencodeV2ReadOnlyPermissions,
 });
 
 function withModel(args: string[], model: string | undefined): string[] {
@@ -213,8 +230,26 @@ function withGeminiAllow(args: string[], allow: AllowMode | undefined): string[]
   return [...args, "--approval-mode", "yolo"];
 }
 
-function opencodeEnv(allow: AllowMode | undefined): Env | undefined {
+function opencodeEnv(
+  allow: AllowMode | undefined,
+  major: OpencodeMajorVersion,
+  model?: string,
+): Env | undefined {
+  if (major === 2) {
+    const config: Record<string, unknown> = {};
+    if (model) config.model = model;
+    if (allow === "read-only") config.permissions = opencodeV2ReadOnlyPermissions;
+    if (Object.keys(config).length === 0) return undefined;
+    return {
+      OPENCODE_CONFIG_CONTENT:
+        model === undefined && allow === "read-only" ? opencodeV2ReadOnlyConfig : JSON.stringify(config),
+    };
+  }
   return allow === "read-only" ? { OPENCODE_CONFIG_CONTENT: opencodeReadOnlyConfig } : undefined;
+}
+
+function resolveOpencodeMajor(options: BuildOptions, binary: string, env: Env): OpencodeMajorVersion {
+  return options.opencodeVersion ?? detectOpencodeMajorVersion(binary, env);
 }
 
 function commandWithOptionalEnv(command: string, args: string[], env: Env | undefined): BuiltCommand {
@@ -637,15 +672,24 @@ function buildInteractiveGemini(options: BuildOptions, env: Env): BuiltCommand {
 }
 
 function buildOpencode(options: BuildOptions, env: Env): BuiltCommand {
+  const command = agentBinary("opencode", env);
+  const major = resolveOpencodeMajor(options, command, env);
   const args = ["run", "--format", "json"];
-  const model = options.model ?? DEFAULT_OPENCODE_MODEL;
+  const { model, variant } = formatOpencodeModel(
+    options.model ?? DEFAULT_OPENCODE_MODEL,
+    options.reasoningEffort,
+    major,
+  );
 
+  if (major === 2 && options.allow === "read-only") {
+    args.push("--standalone");
+  }
   args.push("--model", model);
-  if (options.reasoningEffort) {
-    args.push("--variant", options.reasoningEffort);
+  if (variant) {
+    args.push("--variant", variant);
   }
   if (options.allow === "yolo" || options.allow === undefined) {
-    args.push("--dangerously-skip-permissions");
+    args.push(major === 2 ? "--auto" : "--dangerously-skip-permissions");
   }
   if (options.sessionMode === "resume" && options.sessionId) {
     args.push("--session", options.sessionId);
@@ -654,27 +698,47 @@ function buildOpencode(options: BuildOptions, env: Env): BuiltCommand {
   }
   args.push(options.prompt);
 
-  return commandWithOptionalEnv(agentBinary("opencode", env), args, opencodeEnv(options.allow));
+  return commandWithOptionalEnv(command, args, opencodeEnv(options.allow, major));
 }
 
 function buildInteractiveOpencode(options: BuildOptions, env: Env): BuiltCommand {
-  const args = withModel([], options.model ?? DEFAULT_OPENCODE_MODEL);
+  const command = agentBinary("opencode", env);
+  const major = resolveOpencodeMajor(options, command, env);
+  const rawModel = options.model ?? DEFAULT_OPENCODE_MODEL;
+  if (major === 2) {
+    const { model } = formatOpencodeModel(rawModel, options.reasoningEffort, 2);
+    const args = ["--standalone"];
+    if (options.allow === "yolo" || options.allow === undefined) {
+      args.push("--auto");
+    }
+    return commandWithOptionalEnv(command, args, opencodeEnv(options.allow, 2, model));
+  }
+  const args = withModel([], rawModel);
   if (options.allow === "yolo" || options.allow === undefined) {
     args.push("--dangerously-skip-permissions");
   }
-  return commandWithOptionalEnv(agentBinary("opencode", env), args, opencodeEnv(options.allow));
+  return commandWithOptionalEnv(command, args, opencodeEnv(options.allow, 1));
 }
 
 export function buildInteractiveOpencodeRun(options: BuildOptions, env: Env = process.env): BuiltCommand {
-  const args = ["run", "--interactive"];
-  const model = options.model ?? DEFAULT_OPENCODE_MODEL;
+  const command = agentBinary("opencode", env);
+  const major = resolveOpencodeMajor(options, command, env);
+  const args = major === 2 ? ["run"] : ["run", "--interactive"];
+  const { model, variant } = formatOpencodeModel(
+    options.model ?? DEFAULT_OPENCODE_MODEL,
+    options.reasoningEffort,
+    major,
+  );
 
+  if (major === 2 && options.allow === "read-only") {
+    args.push("--standalone");
+  }
   args.push("--model", model);
-  if (options.reasoningEffort) {
-    args.push("--variant", options.reasoningEffort);
+  if (variant) {
+    args.push("--variant", variant);
   }
   if (options.allow === "yolo" || options.allow === undefined) {
-    args.push("--dangerously-skip-permissions");
+    args.push(major === 2 ? "--auto" : "--dangerously-skip-permissions");
   }
   if (options.sessionMode === "resume" && options.sessionId) {
     args.push("--session", options.sessionId);
@@ -683,7 +747,7 @@ export function buildInteractiveOpencodeRun(options: BuildOptions, env: Env = pr
   }
   args.push(options.prompt);
 
-  return commandWithOptionalEnv(agentBinary("opencode", env), args, opencodeEnv(options.allow));
+  return commandWithOptionalEnv(command, args, opencodeEnv(options.allow, major));
 }
 
 function buildPi(options: BuildOptions, env: Env): BuiltCommand {
