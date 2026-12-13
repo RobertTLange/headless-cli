@@ -77,3 +77,24 @@ test("subscription-only quota returns terminal status and never pays", async () 
   assert.equal(calls, 1);
   assert.equal(outcome.result.code, 78);
 });
+
+test("first billing attempt keeps exact requested timeout across millisecond ticks", async () => {
+  let clock = 1000;
+  let seenTimeout: number | undefined;
+  await runWithBilling({
+    agent: "opencode",
+    mode: "auto",
+    env: {},
+    options: { prompt: "hi" },
+    timeoutSeconds: 1,
+    now: () => {
+      clock += 1;
+      return clock;
+    },
+    execute: async (attempt) => {
+      seenTimeout = attempt.timeoutSeconds;
+      return { code: 0, stdout: "" };
+    },
+  });
+  assert.equal(seenTimeout, 1);
+});

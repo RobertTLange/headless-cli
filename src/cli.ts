@@ -119,6 +119,7 @@ import {
 import { forceKillWindowsProcessTree } from "./process-tree.js";
 import { compactOversizedTraceLine } from "./relevant-trace.js";
 import { OpencodeUsageAccumulator } from "./opencode-usage.js";
+import { detectOpencodeMajorVersion, type OpencodeMajorVersion } from "./opencode-version.js";
 import { handleRunCommand as handleRunCommandImpl } from "./run-commands.js";
 import { handleCronCommand as handleCronCommandImpl, type CronCommand } from "./cron-commands.js";
 import { runCronDaemon } from "./cron.js";
@@ -1543,6 +1544,7 @@ function applySessionPlan(commandOptions: {
   outputSchemaJson?: string;
   fast?: boolean;
   reasoningEffort?: ReasoningEffort;
+  opencodeVersion?: OpencodeMajorVersion;
   timeoutSeconds?: number;
 }, plan: SessionPlan | undefined): typeof commandOptions & {
   sessionAlias?: string;
@@ -1669,7 +1671,7 @@ async function discoverNativeSessionId(
 
 async function newestGeminiSessionId(cwd: string | undefined, env: Env): Promise<string> {
   const result = await captureSimpleCommand(
-    { command: "gemini", args: ["--list-sessions", "--skip-trust"] },
+    { command: agentBinary("gemini", env), args: ["--list-sessions", "--skip-trust"] },
     cwd,
     env,
   );
@@ -1697,7 +1699,7 @@ function newestAntigravitySessionId(
 
 async function newestOpenCodeSessionId(cwd: string | undefined, env: Env): Promise<string> {
   const result = await captureSimpleCommand(
-    { command: "opencode", args: ["session", "list", "--format", "json", "--max-count", "20"] },
+    { command: agentBinary("opencode", env), args: ["session", "list", "--format", "json", "--max-count", "20"] },
     cwd,
     env,
   );
@@ -2949,6 +2951,7 @@ async function resolveTmuxWaitPlan(
   cwd: string | undefined,
   env: Env,
   execWrapper?: ExecWrapperCommand,
+  opencodeVersion?: OpencodeMajorVersion,
 ): Promise<{ strategy: WaitResolveStrategy; identity: Partial<BuildOptions>; prompt: string }> {
   if (waitTierForAgent(agent) === "unsupported") {
     throw new CliError(`--tmux --wait is not supported by ${agent}: native transcript resolution is not available`);
@@ -2959,6 +2962,10 @@ async function resolveTmuxWaitPlan(
       identity: {},
       prompt: promptWithTmuxWaitMarker(composedPrompt, sessionName),
     };
+  }
+  if (agent === "opencode" && opencodeVersion === 2) {
+    const sessionId = `ses_${randomUUID().replaceAll("-", "")}`;
+    return { strategy: { kind: "pin", sessionId }, identity: { sessionMode: "new", sessionId }, prompt: composedPrompt };
   }
   switch (waitTierForAgent(agent)) {
     case "pin": {
@@ -4375,6 +4382,16 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
     );
 
     const selectedAgent = parsed.agent;
+    let opencodeVersion: OpencodeMajorVersion | undefined;
+    if (selectedAgent === "opencode") {
+      try {
+        opencodeVersion = detectOpencodeMajorVersion(agentBinary("opencode", env), env, {
+          probeBinary: !parsed.docker && !parsed.modal,
+        });
+      } catch (error) {
+        throw toCliError(error);
+      }
+    }
     if (parsed.tmux) {
       const tmuxWaitWorkDir = cwd ?? process.cwd();
       const sessionName = parsed.sessionAlias
@@ -4457,7 +4474,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
       // Decide how `--tmux --wait` will locate this run's transcript without a
       // prompt marker (pin/mint/tag/dir per harness; claim under a launch lock).
       const waitPlan = parsed.wait
-        ? await resolveTmuxWaitPlan(parsed.agent, tmuxSessionName, composedPrompt, cwd, env, execWrapper)
+        ? await resolveTmuxWaitPlan(parsed.agent, tmuxSessionName, composedPrompt, cwd, env, execWrapper, opencodeVersion)
         : undefined;
       const tmuxPrompt = waitPlan?.prompt ?? composedPrompt;
       const tmuxCommandOptions = {
@@ -4467,6 +4484,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
         allow,
         fast,
         reasoningEffort: configuredDefaults.reasoningEffort,
+        opencodeVersion,
         ...(waitPlan?.identity ?? {}),
       };
       const tmuxCommand = wrapCommandWithExecWrapper(
@@ -4479,7 +4497,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
         parsed.agent,
         configuredDefaults.reasoningEffort,
         "tmux",
-        parsed.wait,
+        parsed.wait || opencodeVersion === 2,
       );
       if (reasoningWarning) {
         stderr(reasoningWarning);
@@ -4680,6 +4698,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
       outputSchemaFile: outputSchema?.file,
       outputSchemaJson: outputSchema?.json,
       fast, reasoningEffort: configuredDefaults.reasoningEffort,
+      opencodeVersion,
       timeoutSeconds: parsed.modal ? modalTimeoutSeconds : commandTimeoutSeconds,
     }, commandSessionPlan);
     const buildAttemptCommand = (attemptEnv: Env, options: BuildOptions): BuiltCommand => {

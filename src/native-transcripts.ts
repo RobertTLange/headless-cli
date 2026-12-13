@@ -1,6 +1,5 @@
 import { closeSync, constants, existsSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { spawnSync } from "node:child_process";
 
 import {
   assertSafeDockerAntigravityState,
@@ -8,6 +7,13 @@ import {
   assertSafeDockerOpenCodeDatabase,
   assertSafeDockerTree,
 } from "./docker-transcript-safety.js";
+import {
+  opencodeDatabasePath,
+  queryLatestOpencodeSessionIds,
+  queryOpencodeCompletionText,
+  queryOpencodeSessionIdByTitle,
+  queryOpencodeTranscriptIncludesText,
+} from "./opencode-db.js";
 import { extractFinalMessage } from "./output.js";
 import type { NativeTranscript } from "./runs.js";
 import type { AgentName, Env } from "./types.js";
@@ -174,53 +180,14 @@ function readTranscriptSlice(transcript: NativeTranscript): string {
 }
 
 function indexOpenCodeCompletion(transcript: NativeTranscript): string {
-  if (!transcript.sessionId || !/^[A-Za-z0-9_.:-]+$/.test(transcript.sessionId)) return "";
+  if (!transcript.sessionId) return "";
   const startedAtMs = transcript.startedAt ? Date.parse(transcript.startedAt) : Number.NaN;
-  const sqlite = spawnSync(
-    "sqlite3",
-    [
-      transcript.path,
-      [
-        "select json_extract(part.data, '$.text')",
-        "from part",
-        "join message on message.id = part.message_id",
-        `where part.session_id = '${transcript.sessionId.replaceAll("'", "''")}'`,
-        "and json_extract(part.data, '$.type') = 'text'",
-        "and json_extract(message.data, '$.role') = 'assistant'",
-        ...(Number.isFinite(startedAtMs) ? [`and part.time_created >= ${Math.floor(startedAtMs)}`] : []),
-        "order by json_extract(part.data, '$.metadata.openai.phase') = 'final_answer' desc, part.time_created desc",
-        "limit 1;",
-      ].join("\n"),
-    ],
-    { encoding: "utf8" },
-  );
-  if (sqlite.status !== 0) return "";
-  return sqlite.stdout.trim();
+  return queryOpencodeCompletionText(transcript.path, transcript.sessionId, startedAtMs);
 }
 
 function openCodeTranscriptIncludesText(transcript: NativeTranscript, text: string): boolean {
-  if (!transcript.sessionId || !/^[A-Za-z0-9_.:-]+$/.test(transcript.sessionId)) return false;
-  const sqlite = spawnSync(
-    "sqlite3",
-    [
-      "-json",
-      transcript.path,
-      [
-        "select part.data as part_data",
-        "from part",
-        `where part.session_id = '${transcript.sessionId.replaceAll("'", "''")}'`,
-        "order by part.time_created asc;",
-      ].join("\n"),
-    ],
-    { encoding: "utf8" },
-  );
-  if (sqlite.status !== 0 || !sqlite.stdout.trim()) return false;
-  try {
-    const rows = JSON.parse(sqlite.stdout) as unknown;
-    return Array.isArray(rows) && rows.some((row) => asString(asRecord(row).part_data).includes(text));
-  } catch {
-    return false;
-  }
+  if (!transcript.sessionId) return false;
+  return queryOpencodeTranscriptIncludesText(transcript.path, transcript.sessionId, text);
 }
 
 function claudeTranscriptPath(nativeId: string, workDir: string | undefined, env: Env): string | undefined {
@@ -267,14 +234,6 @@ function geminiTranscriptPath(nativeId: string, workDir: string | undefined, env
   const projectSlot = geminiProjectSlot(root, workspace);
   if (!projectSlot) return undefined;
   return findFileContaining(join(root, "tmp", projectSlot, "chats"), nativeId.slice(0, 8));
-}
-
-function opencodeDatabasePath(env: Env): string | undefined {
-  return env.OPENCODE_DATA_HOME
-    ? join(env.OPENCODE_DATA_HOME, "opencode.db")
-    : env.HOME
-      ? join(env.HOME, ".local", "share", "opencode", "opencode.db")
-      : undefined;
 }
 
 function piTranscriptPath(nativeId: string, workDir: string | undefined, env: Env): string | undefined {
@@ -437,35 +396,13 @@ function latestOpenCodeTranscripts(
   }
   const directories = uniqueStrings([workspace, workDir].filter((value): value is string => Boolean(value)));
   const startedAtMs = partial.startedAt ? Date.parse(partial.startedAt) : Number.NaN;
-  const whereDirectory = directories.map((directory) => `'${directory.replaceAll("'", "''")}'`).join(", ");
-  const sqlite = spawnSync(
-    "sqlite3",
-    [
-      ...(dockerSessionRoot ? ["-batch", "-nofollow", "-readonly", "-safe"] : []),
-      databasePath,
-      [
-        "select id",
-        "from session",
-        `where directory in (${whereDirectory})`,
-        ...(Number.isFinite(startedAtMs) ? [`and time_updated >= ${Math.floor(startedAtMs)}`] : []),
-        "order by time_updated desc",
-        `limit ${Math.max(0, limit)};`,
-      ].join("\n"),
-    ],
-    {
-      encoding: "utf8",
-      ...(dockerSessionRoot ? { maxBuffer: 1024 * 1024, timeout: 5_000 } : {}),
-    },
+  const sessionIds = queryLatestOpencodeSessionIds(
+    databasePath,
+    directories,
+    startedAtMs,
+    limit,
+    Boolean(dockerSessionRoot),
   );
-  const sessionIds = sqlite.status === 0
-    ? sqlite.stdout
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter(
-        (sessionId) =>
-          Boolean(sessionId) && (!dockerSessionRoot || /^[A-Za-z0-9_.:-]{1,256}$/.test(sessionId)),
-      )
-    : [];
   return sessionIds.map((sessionId) => ({ kind: "sqlite", path: databasePath, sessionId, ...partial }));
 }
 
@@ -496,24 +433,7 @@ export function resolveOpencodeTranscriptByTitle(
   if (!path || !existsSync(path) || !workspace || !title) return undefined;
   const directories = uniqueStrings([workspace, workDir].filter((value): value is string => Boolean(value)));
   const startedAtMs = partial.startedAt ? Date.parse(partial.startedAt) : Number.NaN;
-  const whereDirectory = directories.map((directory) => `'${directory.replaceAll("'", "''")}'`).join(", ");
-  const sqlite = spawnSync(
-    "sqlite3",
-    [
-      path,
-      [
-        "select id",
-        "from session",
-        `where directory in (${whereDirectory})`,
-        `and title = '${title.replaceAll("'", "''")}'`,
-        ...(Number.isFinite(startedAtMs) ? [`and time_updated >= ${Math.floor(startedAtMs)}`] : []),
-        "order by time_updated desc",
-        "limit 1;",
-      ].join("\n"),
-    ],
-    { encoding: "utf8" },
-  );
-  const sessionId = sqlite.status === 0 ? sqlite.stdout.split(/\r?\n/).map((line) => line.trim()).find(Boolean) : undefined;
+  const sessionId = queryOpencodeSessionIdByTitle(path, directories, title, startedAtMs);
   return sessionId ? { kind: "sqlite", path, sessionId, ...partial } : undefined;
 }
 

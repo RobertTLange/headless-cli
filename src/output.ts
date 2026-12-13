@@ -285,7 +285,11 @@ function flattenRecords(value: unknown): JsonRecord[] {
 function formatErrorRecord(record: JsonRecord): string {
   const error = asRecord(record.error);
   const source = Object.keys(error).length > 0 ? error : record;
-  const name = asString(source.name).trim() || asString(record.type).trim();
+  const sourceType = asString(source.type).trim();
+  const name =
+    asString(source.name).trim() ||
+    (sourceType && sourceType !== "unknown" ? sourceType : "") ||
+    asString(record.type).trim();
   const data = asRecord(source.data);
   const message =
     asString(source.message).trim() ||
@@ -354,6 +358,9 @@ export function extractAgentError(agent: AgentName, stdout: string): string {
     }
 
     const rowType = asString(record.type).trim().toLowerCase();
+    if (agent === "opencode" && rowType === "retry") {
+      continue;
+    }
     if (rowType !== "error" && Object.keys(asRecord(record.error)).length === 0) {
       continue;
     }
