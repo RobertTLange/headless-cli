@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { spawnSync } from "node:child_process";
 
+import { queryOpencodeActivityRecords } from "./opencode-db.js";
 import type { NativeTranscript } from "./runs.js";
 import type { AgentName } from "./types.js";
 
@@ -73,43 +73,14 @@ function readTranscriptSlice(transcript: NativeTranscript): string {
 }
 
 function readOpenCodeActivityEvents(transcript: NativeTranscript): NativeActivityEvent[] {
-  if (!transcript.sessionId || !/^[A-Za-z0-9_.:-]+$/.test(transcript.sessionId)) return [];
-  const sqlite = spawnSync(
-    "sqlite3",
-    [
-      "-json",
-      transcript.path,
-      [
-        "select json_extract(message.data, '$.role') as role, part.data as part_data, part.time_updated as time_updated, part.time_created as time_created",
-        "from part",
-        "join message on message.id = part.message_id",
-        `where part.session_id = '${transcript.sessionId.replaceAll("'", "''")}'`,
-        "order by part.time_created asc;",
-      ].join("\n"),
-    ],
-    { encoding: "utf8" },
+  if (!transcript.sessionId) return [];
+  return queryOpencodeActivityRecords(transcript.path, transcript.sessionId).map((record) =>
+    toActivityEvent("opencode", {
+      ...record,
+      role: normalizeRole(record.role),
+      timestamp: epochMsFromUnknown(record.timestamp),
+    }),
   );
-  if (sqlite.status !== 0 || !sqlite.stdout.trim()) return [];
-  try {
-    const rows = JSON.parse(sqlite.stdout) as unknown;
-    if (!Array.isArray(rows)) return [];
-    return rows.flatMap((row) => {
-      const record = asJsonRecord(row);
-      const part = asJsonRecord(parseJson(asString(record.part_data)));
-      const role = normalizeRole(record.role);
-      return [
-        toActivityEvent("opencode", {
-          type: part.type,
-          role,
-          part,
-          message: { role },
-          timestamp: epochMsFromUnknown(record.time_updated) ?? epochMsFromUnknown(record.time_created),
-        }),
-      ];
-    });
-  } catch {
-    return [];
-  }
 }
 
 function parseActivityEvents(agent: AgentName, text: string): NativeActivityEvent[] {

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +11,14 @@ import {
   buildInteractiveOpencodeRun,
 } from "../src/agents.ts";
 import { runCli } from "../src/cli.ts";
+import {
+  deriveNativeTranscriptActivity,
+  indexNativeAssistantCompletion,
+  nativeTranscriptIncludesText,
+  resolveLatestNativeTranscript,
+  resolveOpencodeTranscriptByTitle,
+} from "../src/native-transcripts.ts";
+import { opencodeDatabasePath } from "../src/opencode-db.ts";
 import {
   extractAgentError,
   extractFinalMessage,
@@ -305,3 +314,127 @@ test("OpenCode v2 JSON stream extracts final message, session ID, usage, typed e
     "opencode error: error: Server unavailable",
   );
 });
+
+test("opencodeDatabasePath honors OPENCODE_DB, OPENCODE_DATA_HOME, XDG_DATA_HOME, and HOME", () => {
+  assert.equal(opencodeDatabasePath({ HOME: "/home/u" }), "/home/u/.local/share/opencode/opencode.db");
+  assert.equal(
+    opencodeDatabasePath({ HOME: "/home/u", XDG_DATA_HOME: "/xdg/data" }),
+    "/xdg/data/opencode/opencode.db",
+  );
+  assert.equal(
+    opencodeDatabasePath({ HOME: "/home/u", XDG_DATA_HOME: "/xdg/data", OPENCODE_DATA_HOME: "/custom/data" }),
+    "/custom/data/opencode.db",
+  );
+  assert.equal(
+    opencodeDatabasePath({ HOME: "/home/u", XDG_DATA_HOME: "/xdg/data", OPENCODE_DB: "opencode-canary.db" }),
+    "/xdg/data/opencode/opencode-canary.db",
+  );
+  assert.equal(
+    opencodeDatabasePath({ HOME: "/home/u", OPENCODE_DB: "/var/lib/opencode/custom.db" }),
+    "/var/lib/opencode/custom.db",
+  );
+  assert.equal(opencodeDatabasePath({ HOME: "/home/u", OPENCODE_DB: ":memory:" }), undefined);
+});
+
+test(
+  "OpenCode v2 SQLite tables (session_v2, session_message, session_part) resolve transcripts, completions, and activity",
+  { skip: spawnSync("sqlite3", ["--version"]).status !== 0 },
+  () => {
+    const dir = mkdtempSync(join(tmpdir(), "headless-opencode-v2-db-"));
+    try {
+      const workDir = join(dir, "workspace");
+      const xdgData = join(dir, "xdg-data");
+      const dbDir = join(xdgData, "opencode");
+      mkdirSync(workDir, { recursive: true });
+      mkdirSync(dbDir, { recursive: true });
+      const dbPath = join(dbDir, "opencode.db");
+      const now = Date.now();
+
+      const schemaSql = [
+        "create table session_v2 (id text primary key, directory text not null, title text, time_created integer not null, time_updated integer not null);",
+        "create table session_message (id text primary key, session_id text not null, type text not null, seq integer not null, time_created integer not null, time_updated integer not null, data text not null);",
+        "create table session_part (message_id text not null, session_id text not null, ordinal integer not null, type text not null, call_id text, time_created integer not null, time_updated integer not null, data text not null, primary key (message_id, ordinal));",
+        `insert into session_v2 values ('ses_v2_running', '${workDir}', 'tag-running', ${now - 1000}, ${now - 500});`,
+        `insert into session_message values ('msg_u1', 'ses_v2_running', 'user', 1, ${now - 900}, ${now - 900}, '{"text":"run tests now"}');`,
+        `insert into session_message values ('msg_a1', 'ses_v2_running', 'assistant', 2, ${now - 800}, ${now - 500}, '{"agent":"build"}');`,
+        `insert into session_part values ('msg_a1', 'ses_v2_running', 0, 'tool', 'call_1', ${now - 700}, ${now - 500}, '{"type":"tool","id":"call_1","name":"shell","state":{"status":"running","input":{"command":"npm test"}}}');`,
+        `insert into session_v2 values ('ses_v2_done', '${workDir}', 'tag-done', ${now - 400}, ${now});`,
+        `insert into session_message values ('msg_u2', 'ses_v2_done', 'user', 1, ${now - 350}, ${now - 350}, '{"text":"summarize repo"}');`,
+        `insert into session_message values ('msg_a2', 'ses_v2_done', 'assistant', 2, ${now - 300}, ${now - 100}, '{"finish":"stop"}');`,
+        `insert into session_part values ('msg_a2', 'ses_v2_done', 0, 'tool', 'call_2', ${now - 250}, ${now - 200}, '{"type":"tool","id":"call_2","name":"read","state":{"status":"completed","input":{"path":"README.md"}}}');`,
+        `insert into session_part values ('msg_a2', 'ses_v2_done', 1, 'text', null, ${now - 180}, ${now - 150}, '{"type":"text","text":"draft answer"}');`,
+        `insert into session_part values ('msg_a2', 'ses_v2_done', 2, 'text', null, ${now - 120}, ${now - 100}, '{"type":"text","text":"v2 final answer","native":{"openai":{"phase":"final_answer"}}}');`,
+        `insert into session_message values ('msg_idle', 'ses_v2_done', 'idle', 3, ${now}, ${now}, '{"outcome":"succeeded"}');`,
+      ].join("\n");
+      const created = spawnSync("sqlite3", [dbPath, schemaSql], { encoding: "utf8" });
+      assert.equal(created.status, 0, created.stderr);
+
+      const env = { HOME: dir, XDG_DATA_HOME: xdgData };
+      const latest = resolveLatestNativeTranscript("opencode", workDir, env);
+      assert.equal(latest?.sessionId, "ses_v2_done");
+
+      const byTitle = resolveOpencodeTranscriptByTitle(workDir, env, "tag-done");
+      assert.equal(byTitle?.sessionId, "ses_v2_done");
+      assert.equal(indexNativeAssistantCompletion("opencode", byTitle)?.message, "v2 final answer");
+      assert.equal(nativeTranscriptIncludesText(byTitle, "summarize repo"), true);
+      assert.equal(nativeTranscriptIncludesText(byTitle, "v2 final answer"), true);
+
+      const doneActivity = deriveNativeTranscriptActivity("opencode", byTitle, { nowMs: now + 100 });
+      assert.equal(doneActivity.status, "idle");
+      assert.equal(doneActivity.reason, "terminal_done");
+      assert.equal(doneActivity.message, "v2 final answer");
+
+      const runningTranscript = resolveOpencodeTranscriptByTitle(workDir, env, "tag-running");
+      assert.equal(runningTranscript?.sessionId, "ses_v2_running");
+      const runningActivity = deriveNativeTranscriptActivity("opencode", runningTranscript, { nowMs: now + 100 });
+      assert.equal(runningActivity.status, "running");
+      assert.equal(runningActivity.reason, "pending_tool_use_fresh");
+    } finally {
+      rmSync(dir, { force: true, recursive: true });
+    }
+  },
+);
+
+test(
+  "OpenCode dual-schema migrated SQLite database supports both v1 and v2 sessions",
+  { skip: spawnSync("sqlite3", ["--version"]).status !== 0 },
+  () => {
+    const dir = mkdtempSync(join(tmpdir(), "headless-opencode-dual-db-"));
+    try {
+      const workDir = join(dir, "workspace");
+      const dbDir = join(dir, ".local", "share", "opencode");
+      mkdirSync(workDir, { recursive: true });
+      mkdirSync(dbDir, { recursive: true });
+      const dbPath = join(dbDir, "opencode.db");
+      const now = Date.now();
+
+      const dualSql = [
+        "create table session (id text primary key, directory text not null, title text, time_updated integer not null);",
+        "create table message (id text primary key, session_id text not null, time_created integer not null, time_updated integer not null, data text not null);",
+        "create table part (id text primary key, message_id text not null, session_id text not null, time_created integer not null, time_updated integer not null, data text not null);",
+        "create table session_v2 (id text primary key, directory text not null, title text, time_created integer not null, time_updated integer not null);",
+        "create table session_message (id text primary key, session_id text not null, type text not null, seq integer not null, time_created integer not null, time_updated integer not null, data text not null);",
+        "create table session_part (message_id text not null, session_id text not null, ordinal integer not null, type text not null, call_id text, time_created integer not null, time_updated integer not null, data text not null, primary key (message_id, ordinal));",
+        `insert into session values ('ses_v1_old', '${workDir}', 'legacy-tag', ${now - 2000});`,
+        `insert into message values ('msg_v1', 'ses_v1_old', ${now - 1900}, ${now - 1900}, '{"role":"assistant"}');`,
+        `insert into part values ('prt_v1', 'msg_v1', 'ses_v1_old', ${now - 1800}, ${now - 1800}, '{"type":"text","text":"legacy v1 completion"}');`,
+        `insert into session_v2 values ('ses_v2_new', '${workDir}', 'modern-tag', ${now - 500}, ${now});`,
+        `insert into session_message values ('msg_v2', 'ses_v2_new', 'assistant', 1, ${now - 200}, ${now}, '{"finish":"stop"}');`,
+        `insert into session_part values ('msg_v2', 'ses_v2_new', 0, 'text', null, ${now - 100}, ${now}, '{"type":"text","text":"modern v2 completion"}');`,
+      ].join("\n");
+      const created = spawnSync("sqlite3", [dbPath, dualSql], { encoding: "utf8" });
+      assert.equal(created.status, 0, created.stderr);
+
+      const env = { HOME: dir };
+      const latest = resolveLatestNativeTranscript("opencode", workDir, env, {}, { dockerSessionRoot: dir });
+      assert.equal(latest?.sessionId, "ses_v2_new");
+      assert.equal(indexNativeAssistantCompletion("opencode", latest)?.message, "modern v2 completion");
+
+      const legacy = resolveOpencodeTranscriptByTitle(workDir, env, "legacy-tag");
+      assert.equal(legacy?.sessionId, "ses_v1_old");
+      assert.equal(indexNativeAssistantCompletion("opencode", legacy)?.message, "legacy v1 completion");
+    } finally {
+      rmSync(dir, { force: true, recursive: true });
+    }
+  },
+);
