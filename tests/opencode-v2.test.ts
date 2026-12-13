@@ -18,7 +18,7 @@ import {
   resolveLatestNativeTranscript,
   resolveOpencodeTranscriptByTitle,
 } from "../src/native-transcripts.ts";
-import { opencodeDatabasePath } from "../src/opencode-db.ts";
+import { expandOpencodeDirectories, opencodeDatabasePath } from "../src/opencode-db.ts";
 import {
   extractAgentError,
   extractFinalMessage,
@@ -26,10 +26,12 @@ import {
   extractUsageSummary,
 } from "../src/output.ts";
 import {
+  buildOpencodeVersionProbe,
   detectOpencodeMajorVersion,
   formatOpencodeModel,
   parseConfiguredOpencodeVersion,
   parseOpencodeMajorVersion,
+  resolveOpencodeExecutable,
 } from "../src/opencode-version.ts";
 
 function writeExecutable(path: string, source: string): void {
@@ -97,6 +99,47 @@ test("detectOpencodeMajorVersion auto-detects v2 binary, respects override, and 
   } finally {
     rmSync(dir, { force: true, recursive: true });
   }
+});
+
+test("Windows OpenCode executable resolution, .cmd probe, and forward-slash directory matching", () => {
+  const existing = new Set([
+    "C:\\Users\\dev\\AppData\\Roaming\\npm\\opencode.CMD",
+    "C:\\tools\\opencode.exe",
+    "C:\\custom\\oc.cmd",
+  ]);
+  const exists = (p: string) => existing.has(p);
+
+  assert.equal(
+    resolveOpencodeExecutable("opencode", { Path: "C:\\Users\\dev\\AppData\\Roaming\\npm" }, "win32", exists),
+    "C:\\Users\\dev\\AppData\\Roaming\\npm\\opencode.CMD",
+  );
+  assert.equal(
+    resolveOpencodeExecutable("opencode.exe", { PATH: "C:\\tools" }, "win32", exists),
+    "C:\\tools\\opencode.exe",
+  );
+  assert.equal(
+    resolveOpencodeExecutable("C:\\custom\\oc", { PATHEXT: ".EXE;.cmd" }, "win32", exists),
+    "C:\\custom\\oc.cmd",
+  );
+
+  assert.deepEqual(
+    buildOpencodeVersionProbe("C:\\npm\\opencode.CMD", { ComSpec: "C:\\Windows\\System32\\cmd.exe" }, "win32"),
+    { file: "C:\\Windows\\System32\\cmd.exe", args: ["/d", "/c", "C:\\npm\\opencode.CMD", "--version"] },
+  );
+  assert.deepEqual(
+    buildOpencodeVersionProbe("C:\\tools\\opencode.exe", {}, "win32"),
+    { file: "C:\\tools\\opencode.exe", args: ["--version"] },
+  );
+  assert.deepEqual(
+    buildOpencodeVersionProbe("/usr/local/bin/opencode", {}, "linux"),
+    { file: "/usr/local/bin/opencode", args: ["--version"] },
+  );
+
+  assert.deepEqual(expandOpencodeDirectories(["C:\\Users\\dev\\repo", "/posix/repo"]), [
+    "C:\\Users\\dev\\repo",
+    "C:/Users/dev/repo",
+    "/posix/repo",
+  ]);
 });
 
 test("OpenCode v2 command builders use #variant, --auto, --standalone read-only permissions, and no --interactive", () => {
