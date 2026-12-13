@@ -98,13 +98,16 @@ const opencodeReadOnlyConfig = JSON.stringify({
   },
 });
 const opencodeV2ReadOnlyPermissions = [
+  { action: "*", resource: "*", effect: "deny" },
   { action: "read", resource: "*", effect: "allow" },
-  { action: "edit", resource: "*", effect: "deny" },
-  { action: "shell", resource: "*", effect: "deny" },
+  { action: "read", resource: "*.env", effect: "deny" },
+  { action: "read", resource: "*.env.*", effect: "deny" },
+  { action: "read", resource: "*.env.example", effect: "allow" },
+  { action: "grep", resource: "*", effect: "allow" },
+  { action: "glob", resource: "*", effect: "allow" },
   { action: "webfetch", resource: "*", effect: "allow" },
   { action: "websearch", resource: "*", effect: "allow" },
   { action: "codesearch", resource: "*", effect: "allow" },
-  { action: "subagent", resource: "*", effect: "deny" },
 ];
 const opencodeV2ReadOnlyConfig = JSON.stringify({
   permissions: opencodeV2ReadOnlyPermissions,
@@ -674,16 +677,13 @@ function buildInteractiveGemini(options: BuildOptions, env: Env): BuiltCommand {
 function buildOpencode(options: BuildOptions, env: Env): BuiltCommand {
   const command = agentBinary("opencode", env);
   const major = resolveOpencodeMajor(options, command, env);
-  const args = ["run", "--format", "json"];
+  const args = major === 2 ? ["run", "--standalone", "--format", "json"] : ["run", "--format", "json"];
   const { model, variant } = formatOpencodeModel(
     options.model ?? DEFAULT_OPENCODE_MODEL,
     options.reasoningEffort,
     major,
   );
 
-  if (major === 2 && options.allow === "read-only") {
-    args.push("--standalone");
-  }
   args.push("--model", model);
   if (variant) {
     args.push("--variant", variant);

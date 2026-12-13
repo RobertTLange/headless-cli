@@ -109,7 +109,7 @@ test("OpenCode v2 command builders use #variant, --auto, --standalone read-only 
   );
   assert.deepEqual(yolo, {
     command: "opencode",
-    args: ["run", "--format", "json", "--model", "openai/gpt-5.4#high", "--auto", "--title", "eval-1", "hello"],
+    args: ["run", "--standalone", "--format", "json", "--model", "openai/gpt-5.4#high", "--auto", "--title", "eval-1", "hello"],
   });
 
   const readOnly = buildAgentCommand(
@@ -119,9 +119,9 @@ test("OpenCode v2 command builders use #variant, --auto, --standalone read-only 
   );
   assert.deepEqual(readOnly.args, [
     "run",
+    "--standalone",
     "--format",
     "json",
-    "--standalone",
     "--model",
     "openai/gpt-5.4",
     "inspect",
@@ -130,10 +130,13 @@ test("OpenCode v2 command builders use #variant, --auto, --standalone read-only 
     permissions?: Array<{ action: string; resource: string; effect: string }>;
   };
   assert.ok(Array.isArray(readOnlyConfig.permissions));
-  assert.ok(readOnlyConfig.permissions?.some((rule) => rule.action === "shell" && rule.effect === "deny"));
-  assert.ok(readOnlyConfig.permissions?.some((rule) => rule.action === "edit" && rule.effect === "deny"));
-  assert.ok(readOnlyConfig.permissions?.some((rule) => rule.action === "subagent" && rule.effect === "deny"));
-  assert.ok(readOnlyConfig.permissions?.some((rule) => rule.action === "read" && rule.effect === "allow"));
+  assert.deepEqual(readOnlyConfig.permissions?.[0], { action: "*", resource: "*", effect: "deny" });
+  assert.ok(readOnlyConfig.permissions?.some((rule) => rule.action === "read" && rule.resource === "*" && rule.effect === "allow"));
+  assert.ok(readOnlyConfig.permissions?.some((rule) => rule.action === "read" && rule.resource === "*.env" && rule.effect === "deny"));
+  assert.ok(readOnlyConfig.permissions?.some((rule) => rule.action === "read" && rule.resource === "*.env.*" && rule.effect === "deny"));
+  assert.ok(readOnlyConfig.permissions?.some((rule) => rule.action === "read" && rule.resource === "*.env.example" && rule.effect === "allow"));
+  assert.ok(readOnlyConfig.permissions?.some((rule) => rule.action === "grep" && rule.effect === "allow"));
+  assert.ok(readOnlyConfig.permissions?.some((rule) => rule.action === "glob" && rule.effect === "allow"));
 
   // Interactive root command in v2 does not accept --model; it passes model via OPENCODE_CONFIG_CONTENT with --standalone.
   const interactive = buildInteractiveAgentCommand(
@@ -175,7 +178,7 @@ test("CLI auto-detects installed OpenCode v2 binary for headless, tmux, and Dock
     );
     assert.equal(
       headlessOut.join(""),
-      "opencode run --format json --model 'openai/gpt-5.4#high' --auto hi\n",
+      "opencode run --standalone --format json --model 'openai/gpt-5.4#high' --auto hi\n",
     );
 
     // Tmux mode in v2 supports reasoning effort without printing an unsupported warning.

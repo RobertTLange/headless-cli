@@ -22,7 +22,7 @@ printf "Review this diff" | headless pi --model claude-opus
 | `codex` | `codex exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check ...` |
 | `cursor` | `agent -p --trust --force --output-format stream-json --model gpt-5.5-medium ...` |
 | `gemini` | `gemini --model gemini-3.1-pro-preview --skip-trust -p ... --output-format stream-json --approval-mode yolo` |
-| `opencode` | v1: `opencode run --format json --model openai/gpt-5.4 [--variant <effort>] --dangerously-skip-permissions ...`; v2: `opencode run --format json --model openai/gpt-5.4[#<effort>] --auto ...` |
+| `opencode` | v1: `opencode run --format json --model openai/gpt-5.4 [--variant <effort>] --dangerously-skip-permissions ...`; v2: `opencode run --standalone --format json --model openai/gpt-5.4[#<effort>] --auto ...` |
 | `pi` | `pi --no-session --mode json --provider openai-codex --model gpt-5.5 --tools read,bash,edit,write ...` |
 
 When no agent is specified, Headless selects the first installed agent in this order: `codex`, `claude`, `pi`, `opencode`, `gemini`, `antigravity`, `cursor`. ACP-compatible agents are explicit-only: use `headless acp --acp-agent ...` or `headless acp --acp-command ...`.
