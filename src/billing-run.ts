@@ -74,7 +74,8 @@ export async function runWithBilling(input: BillingRunOptions): Promise<BillingR
       result = { ...result, code: cancelled };
       break;
     }
-    const remaining = deadline === undefined ? undefined : (deadline - now()) / 1000;
+    const remaining =
+      deadline === undefined ? undefined : index === 0 ? input.timeoutSeconds : (deadline - now()) / 1000;
     if (remaining !== undefined && remaining <= 0) {
       result = { ...result, code: 124 };
       break;

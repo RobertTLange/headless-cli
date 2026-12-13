@@ -10,7 +10,7 @@ export const OPENCODE_VERSION_ENV = "HEADLESS_OPENCODE_VERSION";
 
 const urlTokenPattern = /\bhttps?:\/\/\S+/gi;
 const semverPattern = /\bv?(\d+)\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\b/;
-const versionProbeTimeoutMs = 3_000;
+const versionProbeTimeoutMs = 1_000;
 const versionCache = new Map<string, OpencodeMajorVersion>();
 
 export function parseConfiguredOpencodeVersion(value: string | undefined): OpencodeMajorVersion | undefined {
