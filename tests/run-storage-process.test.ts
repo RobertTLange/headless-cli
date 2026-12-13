@@ -222,6 +222,8 @@ test("Windows process-start probe accepts only an explicit identity", () => {
 
   assert.equal(probe("HEADLESS_PROCESS_START:638920627920000000\r\n"), "win32:638920627920000000");
   assert.match(command, /rootPid = \[uint32\]123/);
+  assert.match(command, /\[System\.Diagnostics\.Process\]::GetProcessById/);
+  assert.doesNotMatch(command, /Get-CimInstance/);
   assert.doesNotMatch(command, /\$args/);
   assert.equal(probe(""), undefined);
   assert.equal(probe("638920627920000000\r\n"), undefined);

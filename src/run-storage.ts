@@ -511,8 +511,7 @@ function windowsProcessStartIdentityProbe(rootPid: number): string {
   return [
     "$ErrorActionPreference = 'Stop'",
     `$rootPid = [uint32]${rootPid}`,
-    "$process = Get-CimInstance Win32_Process -Filter \"ProcessId = $rootPid\"",
-    "if ($null -ne $process) { 'HEADLESS_PROCESS_START:' + $process.CreationDate.ToUniversalTime().Ticks }",
+    "if ($rootPid -le [int]::MaxValue) { $process = [System.Diagnostics.Process]::GetProcessById([int]$rootPid); 'HEADLESS_PROCESS_START:' + $process.StartTime.ToUniversalTime().Ticks }",
   ].join("; ");
 }
 
