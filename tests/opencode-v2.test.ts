@@ -11,6 +11,12 @@ import {
 } from "../src/agents.ts";
 import { runCli } from "../src/cli.ts";
 import {
+  extractAgentError,
+  extractFinalMessage,
+  extractNativeSessionId,
+  extractUsageSummary,
+} from "../src/output.ts";
+import {
   detectOpencodeMajorVersion,
   formatOpencodeModel,
   parseConfiguredOpencodeVersion,
@@ -201,4 +207,101 @@ test("CLI auto-detects installed OpenCode v2 binary for headless, tmux, and Dock
   } finally {
     rmSync(dir, { force: true, recursive: true });
   }
+});
+
+test("OpenCode v2 JSON stream extracts final message, session ID, usage, typed errors, and ignores transient retries", () => {
+  const trace = [
+    JSON.stringify({
+      type: "step_start",
+      timestamp: 1000,
+      sessionID: "ses_v2_abc",
+      part: { id: "prt_1", sessionID: "ses_v2_abc", messageID: "msg_1", type: "step-start" },
+    }),
+    JSON.stringify({
+      type: "retry",
+      timestamp: 1001,
+      sessionID: "ses_v2_abc",
+      messageID: "msg_1",
+      attempt: 1,
+      nextRetryAt: 2000,
+      error: { type: "rate-limit", message: "429 too many requests" },
+    }),
+    JSON.stringify({
+      type: "tool_use",
+      timestamp: 1002,
+      sessionID: "ses_v2_abc",
+      part: {
+        partID: "prt_tool",
+        sessionID: "ses_v2_abc",
+        messageID: "msg_1",
+        type: "tool",
+        id: "call_1",
+        tool: "shell",
+        state: { status: "completed", input: { command: "ls" }, output: "ok" },
+      },
+    }),
+    JSON.stringify({
+      type: "text",
+      timestamp: 1003,
+      sessionID: "ses_v2_abc",
+      part: {
+        id: "prt_text",
+        sessionID: "ses_v2_abc",
+        messageID: "msg_1",
+        type: "text",
+        text: "v2 final response",
+        time: { start: 1002, end: 1003 },
+      },
+    }),
+    JSON.stringify({
+      type: "step_finish",
+      timestamp: 1004,
+      sessionID: "ses_v2_abc",
+      part: {
+        id: "prt_fin",
+        sessionID: "ses_v2_abc",
+        messageID: "msg_1",
+        type: "step-finish",
+        reason: "stop",
+        cost: 0.0125,
+        tokens: { input: 100, output: 40, reasoning: 15, cache: { read: 25, write: 5 } },
+      },
+    }),
+  ].join("\n");
+
+  assert.equal(extractFinalMessage("opencode", trace), "v2 final response");
+  assert.equal(extractNativeSessionId("opencode", trace), "ses_v2_abc");
+  assert.equal(extractAgentError("opencode", trace), "");
+
+  const usage = extractUsageSummary("opencode", trace, { model: "openai/gpt-5.4#high" });
+  assert.equal(usage.provider, "openai");
+  assert.equal(usage.model, "gpt-5.4");
+  assert.equal(usage.inputTokens, 100);
+  assert.equal(usage.outputTokens, 40);
+  assert.equal(usage.reasoningOutputTokens, 15);
+  assert.equal(usage.cacheReadTokens, 25);
+  assert.equal(usage.cacheWriteTokens, 5);
+  assert.equal(usage.cost?.total, 0.0125);
+
+  const typedErrorTrace = JSON.stringify({
+    type: "error",
+    timestamp: 2000,
+    sessionID: "ses_v2_err",
+    error: { type: "provider-auth", message: "Missing OpenAI credential" },
+  });
+  assert.equal(
+    extractAgentError("opencode", typedErrorTrace),
+    "opencode error: provider-auth: Missing OpenAI credential",
+  );
+
+  const unknownErrorTrace = JSON.stringify({
+    type: "error",
+    timestamp: 2001,
+    sessionID: "ses_v2_err",
+    error: { type: "unknown", message: "Server unavailable" },
+  });
+  assert.equal(
+    extractAgentError("opencode", unknownErrorTrace),
+    "opencode error: error: Server unavailable",
+  );
 });

@@ -121,6 +121,11 @@ function latestRecordWith(records: JsonRecord[], predicate: (record: JsonRecord)
   return records.filter(predicate).at(-1);
 }
 
+function stripModelVariant(model: string): string {
+  const hashIndex = model.indexOf("#");
+  return hashIndex > 0 ? model.slice(0, hashIndex) : model;
+}
+
 function requestedProviderModel(context: UsageContext = {}): { provider?: string; model?: string } {
   if (!context.model) {
     return { provider: context.provider, model: context.model };
@@ -129,10 +134,10 @@ function requestedProviderModel(context: UsageContext = {}): { provider?: string
   if (slashIndex > 0) {
     return {
       provider: context.provider ?? context.model.slice(0, slashIndex),
-      model: context.model.slice(slashIndex + 1),
+      model: stripModelVariant(context.model.slice(slashIndex + 1)),
     };
   }
-  return context;
+  return { provider: context.provider, model: stripModelVariant(context.model) };
 }
 
 function defaultProvider(agent: AgentName): string | undefined {
