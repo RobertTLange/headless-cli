@@ -1359,6 +1359,7 @@ test("CLI exits 124 when a one-shot command exceeds --timeout", async () => {
         binary,
         [
           "#!/usr/bin/env node",
+          "if (process.argv.includes('--version')) { process.stdout.write('1.14.25\\n'); process.exit(0); }",
           "setTimeout(() => process.stdout.write('{\"type\":\"message\",\"text\":\"late\"}\\n'), 5000);",
           "",
         ].join("\n"),

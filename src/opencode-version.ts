@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { accessSync, constants, statSync } from "node:fs";
-import { delimiter, join } from "node:path";
+import { delimiter, join, win32 } from "node:path";
 
 import type { Env, ReasoningEffort } from "./types.js";
 
@@ -10,7 +10,7 @@ export const OPENCODE_VERSION_ENV = "HEADLESS_OPENCODE_VERSION";
 
 const urlTokenPattern = /\bhttps?:\/\/\S+/gi;
 const semverPattern = /\bv?(\d+)\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\b/;
-const versionProbeTimeoutMs = 1_000;
+const versionProbeTimeoutMs = 3_000;
 const versionCache = new Map<string, OpencodeMajorVersion>();
 
 export function parseConfiguredOpencodeVersion(value: string | undefined): OpencodeMajorVersion | undefined {
@@ -49,19 +49,65 @@ function isExecutableFile(path: string): boolean {
   }
 }
 
-function resolveExecutable(command: string, env: Env): string | undefined {
-  if (command.includes("/") || command.includes("\\")) {
-    return isExecutableFile(command) ? command : undefined;
+function envPathValue(env: Env, platform: NodeJS.Platform): string {
+  if (platform !== "win32") return env.PATH ?? "";
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toLowerCase() === "path" && value) return value;
   }
-  const extensions = process.platform === "win32" ? (env.PATHEXT || ".EXE;.CMD;.BAT;.COM").split(";") : [""];
-  for (const dir of (env.PATH ?? "").split(delimiter)) {
+  return "";
+}
+
+function windowsExtensions(env: Env): string[] {
+  const raw = env.PATHEXT || env.PathExt || ".EXE;.CMD;.BAT;.COM";
+  const seen = new Set<string>([""]);
+  const list = [""];
+  for (const ext of raw.split(";")) {
+    const trimmed = ext.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    list.push(trimmed);
+  }
+  return list;
+}
+
+export function resolveOpencodeExecutable(
+  command: string,
+  env: Env,
+  platform: NodeJS.Platform = process.platform,
+  exists: (path: string) => boolean = isExecutableFile,
+): string | undefined {
+  const extensions = platform === "win32" ? windowsExtensions(env) : [""];
+  if (command.includes("/") || command.includes("\\")) {
+    for (const ext of extensions) {
+      const candidate = `${command}${ext}`;
+      if (exists(candidate)) return candidate;
+    }
+    return undefined;
+  }
+  const pathDelimiter = platform === "win32" ? ";" : delimiter;
+  const joinPath = platform === "win32" ? win32.join : join;
+  for (const dir of envPathValue(env, platform).split(pathDelimiter)) {
     if (!dir) continue;
     for (const ext of extensions) {
-      const candidate = join(dir, `${command}${ext}`);
-      if (isExecutableFile(candidate)) return candidate;
+      const candidate = joinPath(dir, `${command}${ext}`);
+      if (exists(candidate)) return candidate;
     }
   }
   return undefined;
+}
+
+export function buildOpencodeVersionProbe(
+  resolved: string,
+  env: Env,
+  platform: NodeJS.Platform = process.platform,
+): { file: string; args: string[] } {
+  if (platform === "win32" && /\.(cmd|bat)$/i.test(resolved)) {
+    const comspec = env.ComSpec || env.COMSPEC || "cmd.exe";
+    return { file: comspec, args: ["/d", "/c", resolved, "--version"] };
+  }
+  return { file: resolved, args: ["--version"] };
 }
 
 export function detectOpencodeMajorVersion(
@@ -76,7 +122,7 @@ export function detectOpencodeMajorVersion(
   if (options.probeBinary === false) {
     return 1;
   }
-  const resolved = resolveExecutable(binary, env);
+  const resolved = resolveOpencodeExecutable(binary, env);
   if (!resolved) {
     return 1;
   }
@@ -93,7 +139,8 @@ export function detectOpencodeMajorVersion(
   }
 
   try {
-    const output = execFileSync(resolved, ["--version"], {
+    const probe = buildOpencodeVersionProbe(resolved, env);
+    const output = execFileSync(probe.file, probe.args, {
       env: env as NodeJS.ProcessEnv,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],

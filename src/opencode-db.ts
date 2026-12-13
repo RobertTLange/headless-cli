@@ -106,6 +106,19 @@ function sessionSelectClause(
   ].join("\n");
 }
 
+export function expandOpencodeDirectories(directories: string[]): string[] {
+  const expanded = new Set<string>();
+  for (const directory of directories) {
+    if (!directory) continue;
+    expanded.add(directory);
+    const forwardSlash = directory.replaceAll("\\", "/");
+    if (forwardSlash !== directory) {
+      expanded.add(forwardSlash);
+    }
+  }
+  return [...expanded];
+}
+
 function queryOpencodeSessions(
   databasePath: string,
   directories: string[],
@@ -113,10 +126,11 @@ function queryOpencodeSessions(
   limit: number,
   safeMode: boolean,
 ): string[] {
-  if (directories.length === 0 || limit <= 0) return [];
+  const normalizedDirectories = expandOpencodeDirectories(directories);
+  if (normalizedDirectories.length === 0 || limit <= 0) return [];
   const schema = detectOpencodeDbSchema(databasePath, safeMode);
   const selects: string[] = [];
-  const whereDirectory = directories.map(sqlQuote).join(", ");
+  const whereDirectory = normalizedDirectories.map(sqlQuote).join(", ");
   if (schema.hasV2Sessions) {
     selects.push(sessionSelectClause("session_v2", whereDirectory, extraConditions));
   }
