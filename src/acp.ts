@@ -3,6 +3,7 @@ import { readFileSync, statSync } from "node:fs";
 import { Readable, Writable } from "node:stream";
 
 import * as acp from "@agentclientprotocol/sdk";
+import { splitCommandLine } from "./shell.js";
 import type { AllowMode, BuiltCommand, Env } from "./types.js";
 
 type JsonRecord = Record<string, unknown>;
@@ -41,43 +42,8 @@ function asStringArray(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
 }
 
-function splitCommandLine(value: string): string[] {
-  const parts: string[] = [];
-  let current = "";
-  let quote: '"' | "'" | undefined;
-  let escaping = false;
-
-  for (const char of value) {
-    if (escaping) {
-      current += char;
-      escaping = false;
-      continue;
-    }
-    if (char === "\\" && quote !== "'") {
-      escaping = true;
-      continue;
-    }
-    if ((char === '"' || char === "'") && (!quote || quote === char)) {
-      quote = quote ? undefined : char;
-      continue;
-    }
-    if (/\s/.test(char) && !quote) {
-      if (current) {
-        parts.push(current);
-        current = "";
-      }
-      continue;
-    }
-    current += char;
-  }
-  if (escaping) current += "\\";
-  if (quote) throw new Error(`unterminated quote in ACP command: ${value}`);
-  if (current) parts.push(current);
-  return parts;
-}
-
 export function commandFromCustom(value: string): AcpDistributionCommand {
-  const parts = splitCommandLine(value.trim());
+  const parts = splitCommandLine(value.trim(), "ACP command");
   if (parts.length === 0 || !parts[0]) {
     throw new Error("ACP custom command is empty");
   }

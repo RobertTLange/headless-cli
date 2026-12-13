@@ -16,7 +16,7 @@ import {
 import { spawn, spawnSync } from "node:child_process";
 import { runAcpClient, runAcpStdioAgent } from "./acp.js";
 import { randomUUID } from "node:crypto";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { constants as osConstants, tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { PiCompletionObserver } from "./pi-completion.js";
@@ -47,6 +47,13 @@ import { prepareAntigravityUsageCapture, type AntigravityUsageCapture } from "./
 import { BillingError, prepareBillingAttempt, prepareBillingPreview, resolveBillingMode } from "./billing.js";
 import { runWithBilling, type BillingExecutionAttempt, type BillingRunResult } from "./billing-run.js";
 import { resolveCapacityRetries, waitForCapacityRetry } from "./capacity-retry.js";
+import {
+  EXEC_WRAPPER_ENV,
+  parseExecWrapper,
+  resolveExecWrapper,
+  wrapCommandWithExecWrapper,
+  type ExecWrapperCommand,
+} from "./exec-wrapper.js";
 import { buildDockerBillingVolumeInitCommand, removeDockerBillingVolume } from "./docker-billing.js";
 import { checkAgents, checkDocker, commandExists, commandForAgent, renderAgentChecks, renderDockerCheck } from "./check.js";
 import {
@@ -202,6 +209,7 @@ interface ParsedArgs {
   acpRegistryFile?: string;
   acpRegistryUrl?: string;
   workDir?: string;
+  execWrapper?: string;
   tmuxName?: string;
   sessionAlias?: string;
   docker: boolean;
@@ -320,6 +328,7 @@ function usage(): string {
     "  --prompt, -p <text>   Prompt text.",
     "  --prompt-file <path>  Read prompt from a file.",
     "  --work-dir, -C <path> Run from this directory.",
+    "  --exec-wrapper <cmd> Wrap local agent execution (e.g. bwrap, firejail, or script).",
     "  --docker             Run the agent inside Docker; use --session for durable turns.",
     "  --docker-image <img> Docker image. Defaults to ghcr.io/roberttlange/headless:latest.",
     "  --docker-arg <arg>   Extra docker run argument. Repeat for multiple args.",
@@ -534,6 +543,9 @@ function parseArgs(argv: string[]): ParsedArgs {
       case "--work-dir":
       case "-C":
         parsed.workDir = takeValue(args, arg);
+        break;
+      case "--exec-wrapper":
+        parsed.execWrapper = takeValue(args, arg);
         break;
       case "--docker":
         parsed.docker = true;
@@ -814,6 +826,7 @@ function requestsSdkOutput(argv: string[]): boolean {
     "--team",
     "--work-dir",
     "-C",
+    "--exec-wrapper",
     "--docker-image",
     "--docker-arg",
     "--docker-env",
@@ -1505,12 +1518,13 @@ async function prepareSessionPlan(
   cwd: string | undefined,
   env: Env,
   execution: SessionExecution,
+  execWrapper?: ExecWrapperCommand,
 ): Promise<SessionPlan | undefined> {
   if (!plan || plan.mode !== "new") {
     return plan;
   }
   if (agent === "cursor" && !plan.nativeId && execution === "local") {
-    return { ...plan, nativeId: await mintCursorSessionId(cwd, env) };
+    return { ...plan, nativeId: await mintCursorSessionId(cwd, env, execWrapper) };
   }
   if (agent === "antigravity" && !plan.nativeId) {
     return { ...plan, startedAt: new Date().toISOString() };
@@ -2895,8 +2909,15 @@ async function waitForTmuxFinalMessage(
   }
 }
 
-async function mintCursorSessionId(cwd: string | undefined, env: Env): Promise<string> {
-  const command = { command: agentBinary("cursor", env), args: ["create-chat"] };
+async function mintCursorSessionId(
+  cwd: string | undefined,
+  env: Env,
+  execWrapper?: ExecWrapperCommand,
+): Promise<string> {
+  const command = wrapCommandWithExecWrapper(
+    { command: agentBinary("cursor", env), args: ["create-chat"] },
+    execWrapper,
+  );
   const result = await captureSimpleCommand(command, cwd, env);
   if (result.code !== 0) {
     throw new CliError(
@@ -2927,6 +2948,7 @@ async function resolveTmuxWaitPlan(
   composedPrompt: string,
   cwd: string | undefined,
   env: Env,
+  execWrapper?: ExecWrapperCommand,
 ): Promise<{ strategy: WaitResolveStrategy; identity: Partial<BuildOptions>; prompt: string }> {
   if (waitTierForAgent(agent) === "unsupported") {
     throw new CliError(`--tmux --wait is not supported by ${agent}: native transcript resolution is not available`);
@@ -2944,7 +2966,7 @@ async function resolveTmuxWaitPlan(
       return { strategy: { kind: "pin", sessionId }, identity: { sessionMode: "new", sessionId }, prompt: composedPrompt };
     }
     case "mint": {
-      const sessionId = await mintCursorSessionId(cwd, env);
+      const sessionId = await mintCursorSessionId(cwd, env, execWrapper);
       return { strategy: { kind: "pin", sessionId }, identity: { sessionMode: "new", sessionId }, prompt: composedPrompt };
     }
     case "tag": {
@@ -3228,6 +3250,7 @@ function validateCronCliOptions(parsed: ParsedArgs): void {
       parsed.reasoningEffort !== undefined ||
       parsed.allow !== undefined ||
       parsed.workDir !== undefined ||
+      parsed.execWrapper !== undefined ||
       parsed.docker ||
       hasDockerOptions(parsed) ||
       parsed.modal ||
@@ -3323,6 +3346,16 @@ function validateCronAddCliOptions(parsed: ParsedArgs): void {
   if (!parsed.modal && hasModalOptions(parsed)) {
     throw new CliError("--modal-* options require --modal");
   }
+  if (parsed.execWrapper !== undefined) {
+    try {
+      parseExecWrapper(parsed.execWrapper, "flag");
+    } catch (error) {
+      throw toCliError(error);
+    }
+    if (parsed.docker || parsed.modal) {
+      throw new CliError("--exec-wrapper cannot be used with --docker or --modal");
+    }
+  }
   if (parsed.docker && parsed.modal) {
     throw new CliError("--docker cannot be used with --modal");
   }
@@ -3360,6 +3393,40 @@ function waitForAsyncMessageOwnership(env: Env, command: BuiltCommand): void {
     throw new Error("invalid async message ownership context");
   }
   waitForNodeStoreLockOwner(nodeLockPath(env, runId, nodeId), process.pid);
+}
+
+function execWrapperExists(command: string, cwd: string | undefined, env: Env): boolean {
+  if (commandExists(command, env)) {
+    return true;
+  }
+  if (cwd && (command.includes("/") || command.includes("\\")) && !isAbsolute(command)) {
+    return commandExists(resolve(cwd, command), env);
+  }
+  return false;
+}
+
+function resolveValidatedExecWrapper(
+  explicit: string | undefined,
+  env: Env,
+  options: { docker: boolean; modal: boolean; cwd?: string; checkExists: boolean },
+): ExecWrapperCommand | undefined {
+  let wrapper: ExecWrapperCommand | undefined;
+  try {
+    wrapper = resolveExecWrapper(explicit, env);
+  } catch (error) {
+    throw toCliError(error);
+  }
+  if (!wrapper) {
+    return undefined;
+  }
+  if (options.docker || options.modal) {
+    const label = wrapper.source === "flag" ? "--exec-wrapper" : EXEC_WRAPPER_ENV;
+    throw new CliError(`${label} cannot be used with --docker or --modal`);
+  }
+  if (options.checkExists && !execWrapperExists(wrapper.command, options.cwd, env)) {
+    throw new CliError(`exec wrapper not found: ${wrapper.command}`);
+  }
+  return wrapper;
 }
 
 async function executeStoredNode(
@@ -3412,6 +3479,12 @@ async function executeStoredNode(
     run,
     { baseInstructionPrompt: defaults.baseInstructionPrompt },
   );
+  const execWrapper = resolveValidatedExecWrapper(undefined, env, {
+    docker: false,
+    modal: false,
+    cwd: node.workDir,
+    checkExists: true,
+  });
   const sessionPlan =
     node.coordination === "session"
       ? await prepareSessionPlan(
@@ -3425,28 +3498,32 @@ async function executeStoredNode(
           node.workDir,
           env,
           "local",
+          execWrapper,
         )
       : undefined;
-  const command = withRunEnvironment(
-    buildAgentCommand(
-      node.agent,
-      applySessionPlan(
-        {
-          prompt,
-          workDir: node.workDir,
-          model: defaults.model,
-          profile: node.profile,
-          allow,
-          fast: node.fast,
-          reasoningEffort: defaults.reasoningEffort,
-          timeoutSeconds: config.general.timeoutSeconds,
-        },
-        sessionPlan,
+  const command = wrapCommandWithExecWrapper(
+    withRunEnvironment(
+      buildAgentCommand(
+        node.agent,
+        applySessionPlan(
+          {
+            prompt,
+            workDir: node.workDir,
+            model: defaults.model,
+            profile: node.profile,
+            allow,
+            fast: node.fast,
+            reasoningEffort: defaults.reasoningEffort,
+            timeoutSeconds: config.general.timeoutSeconds,
+          },
+          sessionPlan,
+        ),
+        env,
       ),
-      env,
+      node.runId,
+      node.nodeId,
     ),
-    node.runId,
-    node.nodeId,
+    execWrapper,
   );
   appendRunInvocationLog(env, node.runId, node.nodeId, "run message");
   const result = await executeCommand(node.agent, command, node.workDir, env, stderr, {
@@ -3612,6 +3689,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
             reasoningEffort: parsed.reasoningEffort,
             allow: parsed.allow,
             workDir: validateWorkDir(parsed.workDir),
+            execWrapper: parsed.execWrapper,
             docker: parsed.docker,
             dockerImage: parsed.dockerImage,
             dockerArgs: parsed.dockerArgs,
@@ -3646,6 +3724,12 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
         }
         throw toCliError(error);
       }
+    }
+    if (
+      parsed.execWrapper !== undefined &&
+      (parsed.attach || parsed.rename || parsed.send || parsed.check || parsed.list || parsed.showConfig || parsed.dockerCommand || parsed.runCommand)
+    ) {
+      throw new CliError("--exec-wrapper can only be used with agent runs or cron add");
     }
     if (
       parsed.fast !== undefined &&
@@ -4205,6 +4289,15 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
     if (parsed.fast !== undefined && existingTmuxSession) {
       throw new CliError("--fast cannot be applied to an existing tmux session");
     }
+    if (parsed.execWrapper !== undefined && existingTmuxSession) {
+      throw new CliError("--exec-wrapper cannot be applied to an existing tmux session");
+    }
+    const execWrapper = resolveValidatedExecWrapper(parsed.execWrapper, env, {
+      docker: parsed.docker,
+      modal: parsed.modal,
+      cwd,
+      checkExists: !parsed.printCommand && !existingTmuxSession,
+    });
     const storedNode = parsed.runId && nodeId ? readRun(env, parsed.runId)?.nodes[nodeId] : undefined;
     const storedFastMode = storedNode?.agent === parsed.agent ? storedNode.fast : undefined;
     const fast = parsed.fast ?? storedFastMode;
@@ -4364,7 +4457,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
       // Decide how `--tmux --wait` will locate this run's transcript without a
       // prompt marker (pin/mint/tag/dir per harness; claim under a launch lock).
       const waitPlan = parsed.wait
-        ? await resolveTmuxWaitPlan(parsed.agent, tmuxSessionName, composedPrompt, cwd, env)
+        ? await resolveTmuxWaitPlan(parsed.agent, tmuxSessionName, composedPrompt, cwd, env, execWrapper)
         : undefined;
       const tmuxPrompt = waitPlan?.prompt ?? composedPrompt;
       const tmuxCommandOptions = {
@@ -4376,10 +4469,12 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
         reasoningEffort: configuredDefaults.reasoningEffort,
         ...(waitPlan?.identity ?? {}),
       };
-      const tmuxCommand =
+      const tmuxCommand = wrapCommandWithExecWrapper(
         parsed.agent === "opencode" && parsed.wait
           ? buildInteractiveOpencodeRun(tmuxCommandOptions, env)
-          : buildInteractiveAgentCommand(parsed.agent, tmuxCommandOptions, env);
+          : buildInteractiveAgentCommand(parsed.agent, tmuxCommandOptions, env),
+        execWrapper,
+      );
       const reasoningWarning = unsupportedReasoningEffortWarning(
         parsed.agent,
         configuredDefaults.reasoningEffort,
@@ -4565,7 +4660,14 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
       ? prepareBillingPreview(parsed.agent, billingOptions, billingEnv, billingMode)
       : prepareBillingAttempt(parsed.agent, billingOptions, billingEnv, billingMode);
     if (!parsed.printCommand) {
-      sessionPlan = await prepareSessionPlan(parsed.agent, sessionPlan, cwd, env, parsed.docker ? "docker" : "local");
+      sessionPlan = await prepareSessionPlan(
+        parsed.agent,
+        sessionPlan,
+        cwd,
+        env,
+        parsed.docker ? "docker" : "local",
+        parsed.docker ? undefined : execWrapper,
+      );
     }
     const commandSessionPlan = dockerSessionHome && sessionPlan
       ? { ...sessionPlan, nativeId: dockerSessionNativeId(parsed.agent, sessionPlan.nativeId, dockerSessionHome) }
@@ -4597,6 +4699,8 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
           sessionBootstrap: parsed.agent === "cursor" && sessionPlan?.mode === "new" && dockerSessionHome ? "initialize-cursor" : undefined,
           workDir: cwd ?? process.cwd(),
         });
+      } else if (!parsed.modal) {
+        built = wrapCommandWithExecWrapper(built, execWrapper);
       }
       return built;
     };
