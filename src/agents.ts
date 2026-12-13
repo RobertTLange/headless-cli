@@ -723,22 +723,38 @@ function buildInteractiveOpencode(options: BuildOptions, env: Env): BuiltCommand
 export function buildInteractiveOpencodeRun(options: BuildOptions, env: Env = process.env): BuiltCommand {
   const command = agentBinary("opencode", env);
   const major = resolveOpencodeMajor(options, command, env);
-  const args = major === 2 ? ["run"] : ["run", "--interactive"];
+  if (major === 2) {
+    const { model } = formatOpencodeModel(
+      options.model ?? DEFAULT_OPENCODE_MODEL,
+      options.reasoningEffort,
+      2,
+    );
+    const args = ["--standalone"];
+    if (options.allow === "yolo" || options.allow === undefined) {
+      args.push("--auto");
+    }
+    if (options.sessionId && (options.sessionMode === "new" || options.sessionMode === "resume")) {
+      args.push("--session", options.sessionId);
+    }
+    if (options.prompt) {
+      args.push("--prompt", options.prompt);
+    }
+    return commandWithOptionalEnv(command, args, opencodeEnv(options.allow, 2, model));
+  }
+
+  const args = ["run", "--interactive"];
   const { model, variant } = formatOpencodeModel(
     options.model ?? DEFAULT_OPENCODE_MODEL,
     options.reasoningEffort,
-    major,
+    1,
   );
 
-  if (major === 2 && options.allow === "read-only") {
-    args.push("--standalone");
-  }
   args.push("--model", model);
   if (variant) {
     args.push("--variant", variant);
   }
   if (options.allow === "yolo" || options.allow === undefined) {
-    args.push(major === 2 ? "--auto" : "--dangerously-skip-permissions");
+    args.push("--dangerously-skip-permissions");
   }
   if (options.sessionMode === "resume" && options.sessionId) {
     args.push("--session", options.sessionId);
@@ -747,7 +763,7 @@ export function buildInteractiveOpencodeRun(options: BuildOptions, env: Env = pr
   }
   args.push(options.prompt);
 
-  return commandWithOptionalEnv(command, args, opencodeEnv(options.allow, major));
+  return commandWithOptionalEnv(command, args, opencodeEnv(options.allow, 1));
 }
 
 function buildPi(options: BuildOptions, env: Env): BuiltCommand {

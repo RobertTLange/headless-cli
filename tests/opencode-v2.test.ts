@@ -149,14 +149,14 @@ test("OpenCode v2 command builders use #variant, --auto, --standalone read-only 
     model: "openai/gpt-5.4#medium",
   });
 
-  // Interactive wait run in v2 uses `opencode run` without removed `--interactive` flag.
+  // Interactive wait run in v2 launches the persistent root TUI with pinned ses_ session ID and --prompt.
   const interactiveRun = buildInteractiveOpencodeRun(
-    { prompt: "hi", model: "openai/gpt-5.4", reasoningEffort: "high", sessionMode: "new", sessionTitle: "tag-1" },
+    { prompt: "hi", model: "openai/gpt-5.4", reasoningEffort: "high", sessionMode: "new", sessionId: "ses_abc123" },
     v2Env,
   );
-  assert.deepEqual(interactiveRun, {
-    command: "opencode",
-    args: ["run", "--model", "openai/gpt-5.4#high", "--auto", "--title", "tag-1", "hi"],
+  assert.deepEqual(interactiveRun.args, ["--standalone", "--auto", "--session", "ses_abc123", "--prompt", "hi"]);
+  assert.deepEqual(JSON.parse(interactiveRun.env?.OPENCODE_CONFIG_CONTENT ?? "{}"), {
+    model: "openai/gpt-5.4#high",
   });
 });
 
@@ -436,6 +436,81 @@ test(
       const legacy = resolveOpencodeTranscriptByTitle(workDir, env, "legacy-tag");
       assert.equal(legacy?.sessionId, "ses_v1_old");
       assert.equal(indexNativeAssistantCompletion("opencode", legacy)?.message, "legacy v1 completion");
+    } finally {
+      rmSync(dir, { force: true, recursive: true });
+    }
+  },
+);
+
+test(
+  "CLI opencode v2 --tmux --wait pins a ses_ ID on the persistent root TUI and captures completion",
+  { skip: spawnSync("sqlite3", ["--version"]).status !== 0 },
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), "headless-opencode-v2-tmux-wait-"));
+    try {
+      const workDir = join(dir, "workspace");
+      const binDir = join(dir, "bin");
+      const xdgData = join(dir, "xdg-data");
+      const dbDir = join(xdgData, "opencode");
+      mkdirSync(workDir, { recursive: true });
+      mkdirSync(binDir, { recursive: true });
+      mkdirSync(dbDir, { recursive: true });
+      const dbPath = join(dbDir, "opencode.db");
+      const callsPath = join(dir, "tmux-calls.json");
+
+      writeExecutable(join(binDir, "opencode"), "#!/bin/sh\necho '2.5.1'\n");
+      writeExecutable(
+        join(binDir, "tmux"),
+        [
+          "#!/usr/bin/env node",
+          "const { appendFileSync } = require('node:fs');",
+          "const { spawnSync } = require('node:child_process');",
+          "const args = process.argv.slice(2);",
+          `appendFileSync(${JSON.stringify(callsPath)}, JSON.stringify(args) + '\\n');`,
+          "if (args[0] === 'has-session') process.exit(1);",
+          "if (args[0] === 'new-session') {",
+          "  const cmd = args[args.length - 1] || '';",
+          "  const match = /--session\\s+(ses_[A-Za-z0-9]+)/.exec(cmd);",
+          "  if (match) {",
+          "    const sid = match[1];",
+          "    const now = Date.now();",
+          `    const workDir = ${JSON.stringify(workDir)};`,
+          "    const sql = [",
+          "      'create table if not exists session_v2 (id text primary key, directory text not null, title text, time_created integer not null, time_updated integer not null);',",
+          "      'create table if not exists session_message (id text primary key, session_id text not null, type text not null, seq integer not null, time_created integer not null, time_updated integer not null, data text not null);',",
+          "      'create table if not exists session_part (message_id text not null, session_id text not null, ordinal integer not null, type text not null, call_id text, time_created integer not null, time_updated integer not null, data text not null, primary key (message_id, ordinal));',",
+          "      `insert into session_v2 values ('${sid}', '${workDir}', 'pinned', ${now}, ${now});`,",
+          "      `insert into session_message values ('msg_a', '${sid}', 'assistant', 1, ${now}, ${now}, '{\"finish\":\"stop\"}');`,",
+          "      `insert into session_part values ('msg_a', '${sid}', 0, 'text', null, ${now}, ${now}, '{\"type\":\"text\",\"text\":\"v2 pinned tmux answer\"}');`,",
+          "      `insert into session_message values ('msg_idle', '${sid}', 'idle', 2, ${now + 1}, ${now + 1}, '{\"outcome\":\"succeeded\"}');`,",
+          "    ].join('\\n');",
+          `    spawnSync('sqlite3', [${JSON.stringify(dbPath)}, sql], { encoding: 'utf8' });`,
+          "  }",
+          "  process.exit(0);",
+          "}",
+          "process.exit(0);",
+          "",
+        ].join("\n"),
+      );
+
+      const stdout: string[] = [];
+      const stderr: string[] = [];
+      const code = await runCli(
+        ["opencode", "--tmux", "--wait", "--session", "v2wait", "--work-dir", workDir, "--prompt", "hello v2"],
+        {
+          env: { HOME: dir, XDG_DATA_HOME: xdgData, PATH: `${binDir}:${process.env.PATH ?? ""}` },
+          stdout: (t) => stdout.push(t),
+          stderr: (t) => stderr.push(t),
+        },
+      );
+      assert.equal(code, 0, stderr.join(""));
+      assert.equal(stdout.join(""), "v2 pinned tmux answer\n");
+      const calls = (await import("node:fs")).readFileSync(callsPath, "utf8").trim().split("\n").map((l) => JSON.parse(l) as string[]);
+      const newSession = calls.find((c) => c[0] === "new-session");
+      assert.ok(newSession);
+      const launchedCmd = newSession[newSession.length - 1] ?? "";
+      assert.match(launchedCmd, /opencode --standalone --auto --session ses_[0-9a-f]+ --prompt 'hello v2'/);
+      assert.doesNotMatch(launchedCmd, /opencode run/);
     } finally {
       rmSync(dir, { force: true, recursive: true });
     }

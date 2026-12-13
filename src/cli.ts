@@ -2951,6 +2951,7 @@ async function resolveTmuxWaitPlan(
   cwd: string | undefined,
   env: Env,
   execWrapper?: ExecWrapperCommand,
+  opencodeVersion?: OpencodeMajorVersion,
 ): Promise<{ strategy: WaitResolveStrategy; identity: Partial<BuildOptions>; prompt: string }> {
   if (waitTierForAgent(agent) === "unsupported") {
     throw new CliError(`--tmux --wait is not supported by ${agent}: native transcript resolution is not available`);
@@ -2961,6 +2962,10 @@ async function resolveTmuxWaitPlan(
       identity: {},
       prompt: promptWithTmuxWaitMarker(composedPrompt, sessionName),
     };
+  }
+  if (agent === "opencode" && opencodeVersion === 2) {
+    const sessionId = `ses_${randomUUID().replaceAll("-", "")}`;
+    return { strategy: { kind: "pin", sessionId }, identity: { sessionMode: "new", sessionId }, prompt: composedPrompt };
   }
   switch (waitTierForAgent(agent)) {
     case "pin": {
@@ -4469,7 +4474,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
       // Decide how `--tmux --wait` will locate this run's transcript without a
       // prompt marker (pin/mint/tag/dir per harness; claim under a launch lock).
       const waitPlan = parsed.wait
-        ? await resolveTmuxWaitPlan(parsed.agent, tmuxSessionName, composedPrompt, cwd, env, execWrapper)
+        ? await resolveTmuxWaitPlan(parsed.agent, tmuxSessionName, composedPrompt, cwd, env, execWrapper, opencodeVersion)
         : undefined;
       const tmuxPrompt = waitPlan?.prompt ?? composedPrompt;
       const tmuxCommandOptions = {
