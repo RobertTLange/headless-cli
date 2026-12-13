@@ -3,7 +3,7 @@ import { accessSync, constants, statSync } from "node:fs";
 import { delimiter, join } from "node:path";
 
 import { commandFromCustom, resolveAcpCommand } from "./acp.js";
-import { claudeCommand, claudeOauthExists, listAgents } from "./agents.js";
+import { agentBinary, claudeOauthExists, listAgents } from "./agents.js";
 import {
   BUILTIN_AGENT_DEFAULTS,
   loadHeadlessConfig,
@@ -48,19 +48,7 @@ export function commandForAgent(agent: AgentName, env: Env): string {
       return commandFromCustom(env.HEADLESS_ACP_COMMAND || "headless-acp").command;
     }
   }
-  if (agent === "cursor") {
-    return env.CURSOR_CLI_BIN || "agent";
-  }
-  if (agent === "antigravity") {
-    return env.ANTIGRAVITY_CLI_BIN || env.AGY_CLI_BIN || "agy";
-  }
-  if (agent === "claude") {
-    return claudeCommand(env);
-  }
-  if (agent === "pi") {
-    return env.PI_CODING_AGENT_BIN || "pi";
-  }
-  return agent;
+  return agentBinary(agent, env);
 }
 
 function isExecutable(path: string): boolean {

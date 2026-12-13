@@ -236,8 +236,27 @@ function buildAcp(options: BuildOptions, env: Env): BuiltCommand {
   return { command, args, stdinText: options.prompt };
 }
 
+export function agentBinary(agent: Exclude<AgentName, "acp">, env: Env = process.env): string {
+  switch (agent) {
+    case "antigravity":
+      return env.ANTIGRAVITY_CLI_BIN || env.AGY_CLI_BIN || "agy";
+    case "claude":
+      return claudeCommand(env);
+    case "codex":
+      return env.CODEX_CLI_BIN || env.CODEX_BIN || "codex";
+    case "cursor":
+      return env.CURSOR_CLI_BIN || "agent";
+    case "gemini":
+      return env.GEMINI_CLI_BIN || env.GEMINI_BIN || "gemini";
+    case "opencode":
+      return env.OPENCODE_CLI_BIN || env.OPENCODE_BIN || "opencode";
+    case "pi":
+      return env.PI_CODING_AGENT_BIN || "pi";
+  }
+}
+
 function antigravityCommand(env: Env): string {
-  return env.ANTIGRAVITY_CLI_BIN || env.AGY_CLI_BIN || "agy";
+  return agentBinary("antigravity", env);
 }
 
 function withAntigravityEffort(args: string[], effort: ReasoningEffort | undefined): string[] {
@@ -516,13 +535,14 @@ function buildCodex(options: BuildOptions, env: Env): BuiltCommand {
     args.push(options.sessionId);
   }
 
+  const command = agentBinary("codex", env);
   if (options.promptFile) {
     args.push("-");
-    return { command: "codex", args, stdinFile: options.promptFile };
+    return { command, args, stdinFile: options.promptFile };
   }
 
   args.push("-");
-  return { command: "codex", args, stdinText: options.prompt };
+  return { command, args, stdinText: options.prompt };
 }
 
 function buildInteractiveCodex(options: BuildOptions, env: Env): BuiltCommand {
@@ -546,11 +566,11 @@ function buildInteractiveCodex(options: BuildOptions, env: Env): BuiltCommand {
   } else {
     args.push(options.prompt);
   }
-  return { command: "codex", args };
+  return { command: agentBinary("codex", env), args };
 }
 
 function buildCursor(options: BuildOptions, env: Env): BuiltCommand {
-  const command = env.CURSOR_CLI_BIN || "agent";
+  const command = agentBinary("cursor", env);
   const args = ["-p", "--trust", ...withCursorAllow([], options.allow), "--output-format", "stream-json"];
   const model = cursorModel(options);
 
@@ -567,7 +587,7 @@ function buildCursor(options: BuildOptions, env: Env): BuiltCommand {
 }
 
 function buildInteractiveCursor(options: BuildOptions, env: Env): BuiltCommand {
-  const command = env.CURSOR_CLI_BIN || "agent";
+  const command = agentBinary("cursor", env);
   const args: string[] = [];
   const model = cursorModel(options);
 
@@ -586,7 +606,8 @@ function buildInteractiveCursor(options: BuildOptions, env: Env): BuiltCommand {
   return { command, args };
 }
 
-function buildGemini(options: BuildOptions): BuiltCommand {
+function buildGemini(options: BuildOptions, env: Env): BuiltCommand {
+  const command = agentBinary("gemini", env);
   const args = withModel([], options.model ?? DEFAULT_GEMINI_MODEL);
   args.push("--skip-trust");
   if (options.sessionMode === "resume" && options.sessionId) {
@@ -595,14 +616,14 @@ function buildGemini(options: BuildOptions): BuiltCommand {
 
   if (options.promptFile) {
     args.push("--prompt", "", "--output-format", "stream-json", ...withGeminiAllow([], options.allow));
-    return { command: "gemini", args, stdinFile: options.promptFile };
+    return { command, args, stdinFile: options.promptFile };
   }
 
   args.push("-p", options.prompt, "--output-format", "stream-json", ...withGeminiAllow([], options.allow));
-  return { command: "gemini", args };
+  return { command, args };
 }
 
-function buildInteractiveGemini(options: BuildOptions): BuiltCommand {
+function buildInteractiveGemini(options: BuildOptions, env: Env): BuiltCommand {
   const args = withModel([], options.model ?? DEFAULT_GEMINI_MODEL);
   args.push("--skip-trust");
   if (options.sessionMode === "resume" && options.sessionId) {
@@ -612,10 +633,10 @@ function buildInteractiveGemini(options: BuildOptions): BuiltCommand {
   }
   args.push(...withGeminiAllow([], options.allow));
   args.push(options.prompt);
-  return { command: "gemini", args };
+  return { command: agentBinary("gemini", env), args };
 }
 
-function buildOpencode(options: BuildOptions): BuiltCommand {
+function buildOpencode(options: BuildOptions, env: Env): BuiltCommand {
   const args = ["run", "--format", "json"];
   const model = options.model ?? DEFAULT_OPENCODE_MODEL;
 
@@ -633,18 +654,18 @@ function buildOpencode(options: BuildOptions): BuiltCommand {
   }
   args.push(options.prompt);
 
-  return commandWithOptionalEnv("opencode", args, opencodeEnv(options.allow));
+  return commandWithOptionalEnv(agentBinary("opencode", env), args, opencodeEnv(options.allow));
 }
 
-function buildInteractiveOpencode(options: BuildOptions): BuiltCommand {
+function buildInteractiveOpencode(options: BuildOptions, env: Env): BuiltCommand {
   const args = withModel([], options.model ?? DEFAULT_OPENCODE_MODEL);
   if (options.allow === "yolo" || options.allow === undefined) {
     args.push("--dangerously-skip-permissions");
   }
-  return commandWithOptionalEnv("opencode", args, opencodeEnv(options.allow));
+  return commandWithOptionalEnv(agentBinary("opencode", env), args, opencodeEnv(options.allow));
 }
 
-export function buildInteractiveOpencodeRun(options: BuildOptions): BuiltCommand {
+export function buildInteractiveOpencodeRun(options: BuildOptions, env: Env = process.env): BuiltCommand {
   const args = ["run", "--interactive"];
   const model = options.model ?? DEFAULT_OPENCODE_MODEL;
 
@@ -662,11 +683,11 @@ export function buildInteractiveOpencodeRun(options: BuildOptions): BuiltCommand
   }
   args.push(options.prompt);
 
-  return commandWithOptionalEnv("opencode", args, opencodeEnv(options.allow));
+  return commandWithOptionalEnv(agentBinary("opencode", env), args, opencodeEnv(options.allow));
 }
 
 function buildPi(options: BuildOptions, env: Env): BuiltCommand {
-  const command = env.PI_CODING_AGENT_BIN || "pi";
+  const command = agentBinary("pi", env);
   const args = options.sessionMode ? ["--mode", "json"] : ["--no-session", "--mode", "json"];
   const { provider, model } = piModelSpec(options.model, env);
 
@@ -694,7 +715,7 @@ function buildPi(options: BuildOptions, env: Env): BuiltCommand {
 }
 
 function buildInteractivePi(options: BuildOptions, env: Env): BuiltCommand {
-  const command = env.PI_CODING_AGENT_BIN || "pi";
+  const command = agentBinary("pi", env);
   const args: string[] = [];
   const { provider, model } = piModelSpec(options.model, env);
 

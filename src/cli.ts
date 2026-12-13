@@ -22,6 +22,7 @@ import { fileURLToPath } from "node:url";
 import { PiCompletionObserver } from "./pi-completion.js";
 
 import {
+  agentBinary,
   assertClaudeToolFreeVersion,
   buildAgentCommand,
   buildInteractiveOpencodeRun,
@@ -2895,7 +2896,7 @@ async function waitForTmuxFinalMessage(
 }
 
 async function mintCursorSessionId(cwd: string | undefined, env: Env): Promise<string> {
-  const command = { command: env.CURSOR_CLI_BIN || "agent", args: ["create-chat"] };
+  const command = { command: agentBinary("cursor", env), args: ["create-chat"] };
   const result = await captureSimpleCommand(command, cwd, env);
   if (result.code !== 0) {
     throw new CliError(
@@ -4377,7 +4378,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
       };
       const tmuxCommand =
         parsed.agent === "opencode" && parsed.wait
-          ? buildInteractiveOpencodeRun(tmuxCommandOptions)
+          ? buildInteractiveOpencodeRun(tmuxCommandOptions, env)
           : buildInteractiveAgentCommand(parsed.agent, tmuxCommandOptions, env);
       const reasoningWarning = unsupportedReasoningEffortWarning(
         parsed.agent,

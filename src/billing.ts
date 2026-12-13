@@ -2,6 +2,7 @@ import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 
+import { agentBinary } from "./agents.js";
 import type { HeadlessConfig } from "./config.js";
 import type { AgentName, BillingMode, BuildOptions, Env } from "./types.js";
 
@@ -327,7 +328,7 @@ function readBoundedFile(path: string): string | undefined {
 function nativeStoredAuth(agent: "claude" | "codex", env: Env): StoredAuth {
   const prepared = { ...env };
   remove(prepared, [...claudePaidVariables, "CLAUDE_CODE_OAUTH_TOKEN", "CODEX_API_KEY", "OPENAI_API_KEY", "CODEX_ACCESS_TOKEN"]);
-  const command = agent === "codex" ? "codex" : env.CLAUDE_CODE_BIN || env.CLAUDE_BIN || "claude";
+  const command = agentBinary(agent, env);
   const args = agent === "codex" ? ["login", "status"] : ["auth", "status", "--json"];
   const result = spawnSync(command, args, { env: prepared, encoding: "utf8", timeout: 2000, maxBuffer: 16 * 1024, windowsHide: true });
   const action = agent === "codex" ? "codex login status" : "claude auth status --json";
