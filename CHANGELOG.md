@@ -2,6 +2,11 @@
 
 ## TBD
 
+- Added `--exec-wrapper <cmd>` and `HEADLESS_EXEC_WRAPPER` to wrap local agent execution in containment tools such as `bwrap`, `firejail`, or custom scripts across one-shot runs, `--tmux`, `run message`, `cron add`, and the Python SDK (`exec_wrapper`), failing closed when combined with `--docker` or `--modal` (#37, #38).
+- Unified agent binary resolution and added missing per-agent overrides for Codex (`CODEX_CLI_BIN`/`CODEX_BIN`), Gemini (`GEMINI_CLI_BIN`/`GEMINI_BIN`), and OpenCode (`OPENCODE_CLI_BIN`/`OPENCODE_BIN`) (#37, #38).
+- Fixed Windows node-lock owner identity probing to use `[System.Diagnostics.Process]::GetProcessById` instead of cold-starting WMI/CIM, avoiding slow runner timeouts (#38).
+- Thanks to @ohpauleez for proposing and validating local execution-wrapper support (#37).
+
 ## 0.7.0 - 2026-12-09
 
 - Added a subscription-first billing policy for noninteractive Claude and Codex runs with `--billing auto|subscription|api`, `HEADLESS_BILLING`, and `billing` under `[agents.claude]`/`[agents.codex]`. The default `auto` uses an available subscription and switches once to paid authentication (OpenAI API for Codex, Amazon Bedrock for Claude) after a native subscription limit; `subscription` never switches and rejects Claude settings that select a paid backend or an `apiKeyHelper`. The fallback resumes the native session with its workspace, permissions, and deadline in local, Docker, and Modal runs, and exits with status 78 when it cannot resume safely or has no backup credentials (#31).
