@@ -712,6 +712,13 @@ function buildOpencode(options: BuildOptions, env: Env): BuiltCommand {
     args.push("--session", options.sessionId);
   } else if (options.sessionMode === "new" && options.sessionAlias) {
     args.push("--title", options.sessionAlias);
+  } else if (!options.sessionMode) {
+    // One-shot runs are ephemeral: archive in v2 to keep the session list clean and pass a static
+    // title so OpenCode skips the extra LLM call to auto-generate one.
+    if (major === 2) {
+      args.push("--archived");
+    }
+    args.push("--title", "headless");
   }
   args.push(options.prompt);
 

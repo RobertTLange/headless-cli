@@ -192,7 +192,29 @@ test("OpenCode v2 command builders use #variant, --auto, --standalone read-only 
     "json",
     "--model",
     "openai/gpt-5.4",
+    "--archived",
+    "--title",
+    "headless",
     "inspect",
+  ]);
+
+  // Resumed v2 runs omit --archived and --title.
+  const resumed = buildAgentCommand(
+    "opencode",
+    { prompt: "continue", model: "openai/gpt-5.4", sessionMode: "resume", sessionId: "ses_abc123" },
+    v2Env,
+  );
+  assert.deepEqual(resumed.args, [
+    "run",
+    "--standalone",
+    "--format",
+    "json",
+    "--model",
+    "openai/gpt-5.4",
+    "--auto",
+    "--session",
+    "ses_abc123",
+    "continue",
   ]);
   const readOnlyConfig = JSON.parse(readOnly.env?.OPENCODE_CONFIG_CONTENT ?? "{}") as {
     permissions?: Array<{ action: string; resource: string; effect: string }>;
@@ -246,7 +268,7 @@ test("CLI auto-detects installed OpenCode v2 binary for headless, tmux, and Dock
     );
     assert.equal(
       headlessOut.join(""),
-      "opencode run --standalone --format json --model 'openai/gpt-5.4#high' --auto hi\n",
+      "opencode run --standalone --format json --model 'openai/gpt-5.4#high' --auto --archived --title headless hi\n",
     );
 
     // Tmux mode in v2 supports reasoning effort without printing an unsupported warning.

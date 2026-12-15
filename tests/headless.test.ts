@@ -316,6 +316,8 @@ test("builds reasoning effort flags for supported agents", () => {
     "--variant",
     "medium",
     "--dangerously-skip-permissions",
+    "--title",
+    "headless",
     "hello",
   ]);
 
@@ -493,7 +495,7 @@ test("builds claude, cursor, gemini, opencode, and pi prompt commands", () => {
 
   assert.deepEqual(buildAgentCommand("opencode", { prompt: "hello", model: "oc-model" }, {}), {
     command: "opencode",
-    args: ["run", "--format", "json", "--model", "oc-model", "--dangerously-skip-permissions", "hello"],
+    args: ["run", "--format", "json", "--model", "oc-model", "--dangerously-skip-permissions", "--title", "headless", "hello"],
   });
 
   assert.deepEqual(buildAgentCommand("pi", { prompt: "hello", model: "pi-model" }, {}), {
@@ -1141,7 +1143,7 @@ test("CLI applies model and reasoning defaults from ~/.headless/config.toml", as
     assert.equal(opencodeCode, 0);
     assert.equal(
       stdout.join(""),
-      "opencode run --format json --model openai/gpt-5.5 --variant high --dangerously-skip-permissions hello\n",
+      "opencode run --format json --model openai/gpt-5.5 --variant high --dangerously-skip-permissions --title headless hello\n",
     );
 
     stdout.length = 0;
@@ -1200,7 +1202,7 @@ test("CLI flags override ~/.headless/config.toml defaults", async () => {
     assert.equal(code, 0);
     assert.equal(
       stdout.join(""),
-      "opencode run --format json --model openai/gpt-5.4 --variant low --dangerously-skip-permissions hello\n",
+      "opencode run --format json --model openai/gpt-5.4 --variant low --dangerously-skip-permissions --title headless hello\n",
     );
   } finally {
     rmSync(dir, { force: true, recursive: true });
@@ -1219,7 +1221,7 @@ test("CLI falls back to built-in defaults when ~/.headless/config.toml is missin
     assert.equal(code, 0);
     assert.equal(
       stdout.join(""),
-      "opencode run --format json --model openai/gpt-5.4 --dangerously-skip-permissions hello\n",
+      "opencode run --format json --model openai/gpt-5.4 --dangerously-skip-permissions --title headless hello\n",
     );
   } finally {
     rmSync(dir, { force: true, recursive: true });
@@ -2147,7 +2149,7 @@ test("CLI print-command reads argument-mode prompt files", async () => {
     assert.equal(code, 0);
     assert.equal(
       stdout.join(""),
-      "opencode run --format json --model openai/gpt-5.4 --dangerously-skip-permissions 'from file'\n",
+      "opencode run --format json --model openai/gpt-5.4 --dangerously-skip-permissions --title headless 'from file'\n",
     );
   } finally {
     rmSync(dir, { force: true, recursive: true });
@@ -7155,7 +7157,7 @@ test("CLI executes fake binaries and propagates exit codes", async () => {
     assert.equal(code, 7);
     assert.equal(
       readFileSync(captureFile, "utf8"),
-      "run|--format|json|--model|openai/gpt-5.4|--dangerously-skip-permissions|hello",
+      "run|--format|json|--model|openai/gpt-5.4|--dangerously-skip-permissions|--title|headless|hello",
     );
   } finally {
     rmSync(dir, { force: true, recursive: true });
