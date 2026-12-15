@@ -40,6 +40,13 @@ test("agentBinary resolves per-agent env overrides with CLI_BIN precedence", () 
     agentBinary("opencode", { OPENCODE_CLI_BIN: "/opt/opencode-cli", OPENCODE_BIN: "/opt/opencode" }),
     "/opt/opencode-cli",
   );
+
+  assert.equal(agentBinary("sakana", {}), "sakana");
+  assert.equal(agentBinary("sakana", { SAKANA_BIN: "/opt/sakana" }), "/opt/sakana");
+  assert.equal(
+    agentBinary("sakana", { SAKANA_CLI_BIN: "/opt/sakana-cli", SAKANA_BIN: "/opt/sakana" }),
+    "/opt/sakana-cli",
+  );
 });
 
 test("command builders honor CODEX_BIN, GEMINI_BIN, and OPENCODE_BIN overrides", () => {
@@ -56,9 +63,14 @@ test("command builders honor CODEX_BIN, GEMINI_BIN, and OPENCODE_BIN overrides",
   assert.equal(buildInteractiveAgentCommand("opencode", { prompt: "hi" }, opencodeEnv).command, "/custom/opencode");
   assert.equal(buildInteractiveOpencodeRun({ prompt: "hi" }, opencodeEnv).command, "/custom/opencode");
 
+  const sakanaEnv = { SAKANA_BIN: "/custom/sakana" };
+  assert.equal(buildAgentCommand("sakana", { prompt: "hi" }, sakanaEnv).command, "/custom/sakana");
+  assert.equal(buildInteractiveAgentCommand("sakana", { prompt: "hi" }, sakanaEnv).command, "/custom/sakana");
+
   assert.equal(commandForAgent("codex", codexEnv), "/custom/codex");
   assert.equal(commandForAgent("gemini", geminiEnv), "/custom/gemini");
   assert.equal(commandForAgent("opencode", opencodeEnv), "/custom/opencode");
+  assert.equal(commandForAgent("sakana", sakanaEnv), "/custom/sakana");
 });
 
 test("CLI --check detects CODEX_BIN, GEMINI_BIN, and OPENCODE_BIN overrides", async () => {

@@ -98,6 +98,12 @@ test("builds read-only commands for supported agents", () => {
       "hello",
     ],
   });
+
+  assert.deepEqual(buildAgentCommand("sakana", { prompt: "hello", allow: "read-only" }, {}), {
+    command: "sakana",
+    args: ["--model", "fugu-max", "--permission-mode", "read-only", "exec", "--json", "-"],
+    stdinText: "hello",
+  });
 });
 
 test("builds explicit yolo commands for supported agents", () => {
@@ -172,7 +178,7 @@ test("builds explicit yolo commands for supported agents", () => {
 });
 
 test("defaults to yolo commands for supported agents", () => {
-  const agents = ["antigravity", "claude", "codex", "cursor", "gemini", "opencode", "pi"] as const;
+  const agents = ["antigravity", "claude", "codex", "cursor", "gemini", "opencode", "pi", "sakana"] as const;
 
   for (const agent of agents) {
     assert.deepEqual(
