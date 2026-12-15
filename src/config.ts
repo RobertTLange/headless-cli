@@ -45,6 +45,7 @@ export const BUILTIN_AGENT_DEFAULTS: Record<AgentName, AgentDefaults> = {
   gemini: { model: "gemini-3.1-pro-preview" },
   opencode: { model: "openai/gpt-5.4" },
   pi: { model: "openai-codex/gpt-5.5" },
+  sakana: { model: "fugu-max" },
 };
 
 export function headlessConfigPath(env: Env): string | undefined {
@@ -97,6 +98,7 @@ export function resolveInvocationDefaults(
 function envModelDefault(agent: AgentName, env: Env): string | undefined {
   if (agent === "codex") return env.CODEX_MODEL;
   if (agent === "pi") return env.PI_CODING_AGENT_MODEL;
+  if (agent === "sakana") return env.SAKANA_MODEL;
   return undefined;
 }
 
@@ -215,7 +217,8 @@ function parseAgentName(value: string, lineNumber: number): AgentName {
     value === "cursor" ||
     value === "gemini" ||
     value === "opencode" ||
-    value === "pi"
+    value === "pi" ||
+    value === "sakana"
   ) {
     return value;
   }
@@ -259,7 +262,8 @@ function parseConfigDefaultAgent(value: string, lineNumber: number): AgentName {
     value === "cursor" ||
     value === "gemini" ||
     value === "opencode" ||
-    value === "pi"
+    value === "pi" ||
+    value === "sakana"
   ) {
     return value;
   }

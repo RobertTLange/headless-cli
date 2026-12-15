@@ -21,13 +21,14 @@ import {
   type OpencodeMajorVersion,
 } from "./opencode-version.js";
 
-const agentOrder: AgentName[] = ["acp", "antigravity", "claude", "codex", "cursor", "gemini", "opencode", "pi"];
+const agentOrder: AgentName[] = ["acp", "antigravity", "claude", "codex", "cursor", "gemini", "opencode", "pi", "sakana"];
 const defaultClaudeModel = BUILTIN_AGENT_DEFAULTS.claude.model;
 const defaultCodexModel = BUILTIN_AGENT_DEFAULTS.codex.model;
 export const DEFAULT_CURSOR_MODEL = BUILTIN_AGENT_DEFAULTS.cursor.model ?? "gpt-5.5";
 export const DEFAULT_GEMINI_MODEL = BUILTIN_AGENT_DEFAULTS.gemini.model ?? "gemini-3.1-pro-preview";
 export const DEFAULT_OPENCODE_MODEL = BUILTIN_AGENT_DEFAULTS.opencode.model ?? "openai/gpt-5.4";
 export const DEFAULT_PI_MODEL = BUILTIN_AGENT_DEFAULTS.pi.model ?? "openai-codex/gpt-5.5";
+export const DEFAULT_SAKANA_MODEL = BUILTIN_AGENT_DEFAULTS.sakana.model ?? "fugu-max";
 const claudeReadOnlyTools = "Read,Grep,Glob,LS,WebFetch,WebSearch";
 // `--allow none`: the agent only answers the prompt. Besides switching the built-in tools off, each harness also
 // skips whatever could add tools back (user/project settings, MCP servers, hooks, skills, plugins).
@@ -290,6 +291,8 @@ export function agentBinary(agent: Exclude<AgentName, "acp">, env: Env = process
       return env.OPENCODE_CLI_BIN || env.OPENCODE_BIN || "opencode";
     case "pi":
       return env.PI_CODING_AGENT_BIN || "pi";
+    case "sakana":
+      return env.SAKANA_CLI_BIN || env.SAKANA_BIN || "sakana";
   }
 }
 
@@ -824,6 +827,45 @@ function buildInteractivePi(options: BuildOptions, env: Env): BuiltCommand {
   return { command, args };
 }
 
+function sakanaModel(options: Pick<BuildOptions, "model">, env: Env): string {
+  return options.model || env.SAKANA_MODEL || DEFAULT_SAKANA_MODEL;
+}
+
+function withSakanaAllow(args: string[], allow: AllowMode | undefined): string[] {
+  if (allow === "read-only") {
+    return [...args, "--permission-mode", "read-only"];
+  }
+  return allow === "yolo" || allow === undefined ? [...args, "--yolo"] : args;
+}
+
+function buildSakana(options: BuildOptions, env: Env): BuiltCommand {
+  const args = withModel([], sakanaModel(options, env));
+  if (options.reasoningEffort) {
+    args.push("--effort", options.reasoningEffort);
+  }
+  args.push(...withSakanaAllow([], options.allow), "exec", "--json", "-");
+  const command = agentBinary("sakana", env);
+  if (options.promptFile) {
+    return { command, args, stdinFile: options.promptFile };
+  }
+  return { command, args, stdinText: options.prompt };
+}
+
+function buildInteractiveSakana(options: BuildOptions, env: Env): BuiltCommand {
+  const args = withModel([], sakanaModel(options, env));
+  if (options.reasoningEffort) {
+    args.push("--effort", options.reasoningEffort);
+  }
+  args.push(...withSakanaAllow([], options.allow));
+  if (options.sessionMode === "resume" && options.sessionId) {
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(options.sessionId)) {
+      throw new Error(`invalid sakana session id: ${options.sessionId}`);
+    }
+    args.push("resume", options.sessionId);
+  }
+  return { command: agentBinary("sakana", env), args };
+}
+
 const harnesses: Record<AgentName, AgentHarness> = {
   acp: {
     name: "acp",
@@ -919,6 +961,15 @@ const harnesses: Record<AgentName, AgentHarness> = {
     seedPaths: [".pi/agent/auth.json", ".pi/agent/settings.json"],
     buildCommand: buildPi,
     buildInteractiveCommand: buildInteractivePi,
+  },
+  sakana: {
+    name: "sakana",
+    promptFileMode: "stdin",
+    configRelDir: ".sakana",
+    workspaceConfigRelDir: ".sakana",
+    seedPaths: [".sakana/config.toml", ".sakana/credentials.json", ".sakana/providers.json"],
+    buildCommand: buildSakana,
+    buildInteractiveCommand: buildInteractiveSakana,
   },
 };
 
@@ -1025,6 +1076,12 @@ function validateToolFreeOptions(name: AgentName, options: BuildOptions): void {
 export function buildAgentCommand(name: AgentName, options: BuildOptions, env: Env = process.env): BuiltCommand {
   validateProfileAgent(name, options.profile);
   validateToolFreeOptions(name, options);
+  if (
+    name === "sakana" &&
+    (options.sessionMode !== undefined || options.sessionAlias !== undefined || options.sessionId !== undefined)
+  ) {
+    throw new Error("--session is not supported for one-shot sakana runs; use --tmux --session instead");
+  }
   return getAgentHarness(name).buildCommand(options, env);
 }
 
@@ -1061,6 +1118,7 @@ const waitTiers: Record<AgentName, WaitTier> = {
   opencode: "tag", // --title <uuid>, resolved via the session store
   pi: "dir", // --session-dir <unique dir>
   codex: "claim", // no caller-assignable id; claim the new transcript under a launch lock
+  sakana: "claim", // no caller-assignable id; claim the new <workspace>/.sakana/sessions/<id>.jsonl under a launch lock
   acp: "claim", // generic ACP harness has no shared id mechanism
 };
 

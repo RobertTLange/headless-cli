@@ -26,6 +26,9 @@ export const defaultForwardedEnvNames = [
   "PI_CODING_AGENT_MODELS",
   "PI_CODING_AGENT_PROVIDER",
   "SAKANA_API_KEY",
+  "SAKANA_BASE_URL",
+  "SAKANA_MODEL",
+  "SAKANA_REASONING_EFFORT",
 ];
 
 export interface ForwardedEnvEntry {
