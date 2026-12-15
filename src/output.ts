@@ -129,7 +129,7 @@ function candidateFromRecord(record: JsonRecord, agent: AgentName): string {
     return candidateFromRecord(item, agent);
   }
 
-  if (agent === "codex" && rowType === "agent_message") {
+  if ((agent === "codex" || agent === "sakana") && rowType === "agent_message") {
     const text = asString(record.text).trim();
     if (text) return text;
   }
@@ -443,6 +443,42 @@ function extractAntigravityFinalMessage(stdout: string): string {
   return latest;
 }
 
+export function stripSakanaPragmas(text: string): string {
+  const chunks: string[] = [];
+  let pos = 0;
+  while (pos < text.length) {
+    const start = text.indexOf("<!--", pos);
+    if (start === -1) {
+      chunks.push(text.slice(pos));
+      break;
+    }
+    const endOffset = text.indexOf("-->", start + 4);
+    if (endOffset === -1) {
+      chunks.push(text.slice(pos));
+      break;
+    }
+    const nestedStart = text.indexOf("<!--", start + 4);
+    if (nestedStart !== -1 && nestedStart < endOffset) {
+      chunks.push(text.slice(pos, nestedStart));
+      pos = nestedStart;
+      continue;
+    }
+    const end = endOffset + 3;
+    if (text.slice(start + 4, endOffset).trimStart().startsWith("pragma[")) {
+      const prefix = text.slice(pos, start);
+      if (prefix) {
+        chunks.push(prefix.trimEnd());
+      } else if (chunks.length > 0) {
+        chunks[chunks.length - 1] = (chunks[chunks.length - 1] ?? "").trimEnd();
+      }
+    } else {
+      chunks.push(text.slice(pos, end));
+    }
+    pos = end;
+  }
+  return chunks.join("").trim();
+}
+
 export function extractFinalMessage(agent: AgentName, stdout: string): string {
   if (agent === "antigravity") {
     return extractAntigravityFinalMessage(stdout);
@@ -458,7 +494,8 @@ export function extractFinalMessage(agent: AgentName, stdout: string): string {
   }
 
   const candidates = values.flatMap((value) => collectCandidates(value, agent));
-  return candidates.at(-1)?.trim() ?? "";
+  const finalMessage = candidates.at(-1)?.trim() ?? "";
+  return agent === "sakana" ? stripSakanaPragmas(finalMessage) : finalMessage;
 }
 
 export function extractNativeSessionId(agent: AgentName, stdout: string): string {
@@ -474,7 +511,7 @@ export function extractNativeSessionId(agent: AgentName, stdout: string): string
     return "";
   }
   for (const record of records) {
-    if (agent === "codex") {
+    if (agent === "codex" || agent === "sakana") {
       const threadId = asString(record.thread_id).trim();
       if (asString(record.type).trim().toLowerCase() === "thread.started" && threadId) {
         return threadId;

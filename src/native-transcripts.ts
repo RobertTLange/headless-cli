@@ -1,5 +1,5 @@
-import { closeSync, constants, existsSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { closeSync, constants, existsSync, lstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { isAbsolute, join, relative, resolve } from "node:path";
 
 import {
   assertSafeDockerAntigravityState,
@@ -55,7 +55,9 @@ export function resolveNativeTranscript(
               ? opencodeDatabasePath(env)
               : agent === "pi"
                 ? piTranscriptPath(nativeId, workDir, env)
-                : undefined;
+                : agent === "sakana"
+                  ? sakanaTranscriptPath(nativeId, workDir)
+                  : undefined;
 
   if (!path || !existsSync(path)) return undefined;
   const kind = agent === "opencode" ? "sqlite" : "jsonl";
@@ -140,7 +142,9 @@ export function resolveLatestNativeTranscripts(
             ? latestGeminiTranscripts(workspace, env, partial, options.dockerSessionRoot)
             : agent === "pi"
               ? latestPiTranscripts(workspace, env, partial, options.dockerSessionRoot)
-              : [];
+              : agent === "sakana"
+                ? latestSakanaTranscripts(workspace, partial)
+                : [];
   return paths.slice(0, Math.max(0, limit)).map((path) => ({
     kind: "jsonl",
     path,
@@ -245,6 +249,62 @@ function piTranscriptPath(nativeId: string, workDir: string | undefined, env: En
 function piProjectRoot(workspace: string, env: Env): string | undefined {
   const root = env.PI_CODING_AGENT_HOME ?? (env.HOME ? join(env.HOME, ".pi", "agent") : undefined);
   return root ? join(root, "sessions", piProjectKey(workspace)) : undefined;
+}
+
+function sakanaSessionsRoot(workspace: string): string {
+  return join(workspace, ".sakana", "sessions");
+}
+
+function isValidSakanaSessionId(value: string): boolean {
+  return /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(value) && !value.endsWith(".events");
+}
+
+function isContainedPath(root: string, candidate: string): boolean {
+  const rel = relative(resolve(root), resolve(candidate));
+  return rel === "" || (rel !== ".." && !rel.startsWith("../") && !rel.startsWith("..\\") && !isAbsolute(rel));
+}
+
+function safeSakanaSessionsDir(workspace: string): string | undefined {
+  const sakanaDir = join(workspace, ".sakana");
+  const sessionsDir = sakanaSessionsRoot(workspace);
+  try {
+    const sakanaStat = lstatSync(sakanaDir);
+    if (!sakanaStat.isDirectory() || sakanaStat.isSymbolicLink()) return undefined;
+    const sessionsStat = lstatSync(sessionsDir);
+    if (!sessionsStat.isDirectory() || sessionsStat.isSymbolicLink()) return undefined;
+    const realSessionsDir = realpathSync(sessionsDir);
+    if (!isContainedPath(workspace, realSessionsDir)) return undefined;
+    return realSessionsDir;
+  } catch {
+    return undefined;
+  }
+}
+
+function sakanaTranscriptPath(nativeId: string, workDir: string | undefined): string | undefined {
+  if (!isValidSakanaSessionId(nativeId)) return undefined;
+  const workspace = realWorkspace(workDir);
+  if (!workspace) return undefined;
+  const sessionsDir = safeSakanaSessionsDir(workspace);
+  if (!sessionsDir) return undefined;
+  const candidate = join(sessionsDir, `${nativeId}.jsonl`);
+  try {
+    const stat = lstatSync(candidate);
+    if (!stat.isFile() || stat.isSymbolicLink()) return undefined;
+    const realCandidate = realpathSync(candidate);
+    return isContainedPath(sessionsDir, realCandidate) ? realCandidate : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function latestSakanaTranscripts(workspace: string, partial: Partial<NativeTranscript>): string[] {
+  const sessionsDir = safeSakanaSessionsDir(workspace);
+  if (!sessionsDir) return [];
+  return latestFiles(sessionsDir, partial).filter((path) => {
+    if (path.endsWith(".events.jsonl")) return false;
+    const name = path.split("/").at(-1)?.replace(/\.jsonl$/, "") ?? "";
+    return isValidSakanaSessionId(name);
+  });
 }
 
 function geminiProjectSlot(root: string, workspace: string, dockerSession = false): string {
@@ -547,6 +607,9 @@ function nativeIdFromPath(agent: AgentName, path: string): string | undefined {
   if (agent === "gemini") {
     const match = /session-[^-]+-[^-]+-(.+)$/.exec(name);
     return match?.[1] ?? name;
+  }
+  if (agent === "sakana") {
+    return isValidSakanaSessionId(name) ? name : undefined;
   }
   return name;
 }
