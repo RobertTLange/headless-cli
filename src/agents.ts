@@ -113,8 +113,8 @@ const opencodeV2ReadOnlyPermissions = [
 ];
 // Mirror read-only permissions with `tool.use` policies so per-agent permissions, subagents, saved approvals,
 // and extra tools cannot bypass read-only. Note: OpenCode v2 evaluates `policies` in reverse config-load order,
-// so OPENCODE_CONFIG_CONTENT policies still sit below project `policies` (use OS containment or system/global
-// policy config for adversarial repositories).
+// so OPENCODE_CONFIG_CONTENT policies sit at the lowest policy precedence (below user, project, OPENCODE_CONFIG,
+// well-known, and Console `policies`); use OS containment or host-level policy config for adversarial repositories.
 const opencodeV2ReadOnlyPolicies = [
   { action: "tool.use", resource: "*", effect: "deny" },
   { action: "tool.use", resource: "read:*", effect: "allow" },
