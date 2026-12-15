@@ -22,7 +22,7 @@ printf "Review this diff" | headless pi --model claude-opus
 | `codex` | `codex exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check ...` |
 | `cursor` | `agent -p --trust --force --output-format stream-json --model gpt-5.5-medium ...` |
 | `gemini` | `gemini --model gemini-3.1-pro-preview --skip-trust -p ... --output-format stream-json --approval-mode yolo` |
-| `opencode` | v1: `opencode run --format json --model openai/gpt-5.4 [--variant <effort>] --dangerously-skip-permissions --title headless ...`; v2: `opencode run --standalone --format json --model openai/gpt-5.4[#<effort>] --auto --archived --title headless ...` |
+| `opencode` | v1: `opencode run --format json --model openai/gpt-5.4 [--variant <effort>] --dangerously-skip-permissions --title headless ...`; v2: `opencode run --standalone --format json --model openai/gpt-5.4[#<effort>] --auto [--archived] --title headless ...` (`--archived` on `>= 2.2.6`) |
 | `pi` | `pi --no-session --mode json --provider openai-codex --model gpt-5.5 --tools read,bash,edit,write ...` |
 | `sakana` | `sakana --model fugu-max --yolo exec --json -` (prompt via stdin) |
 
@@ -379,7 +379,7 @@ See [orchestration.md](orchestration.md) for `--role`, `--run`, `--node`, `--tea
 - `CURSOR_API_KEY`: passed to Cursor as `--api-key`.
 - `GEMINI_CLI_BIN`, `GEMINI_BIN`: Gemini CLI binary override. Defaults to `gemini`.
 - `OPENCODE_CLI_BIN`, `OPENCODE_BIN`: OpenCode CLI binary override. Defaults to `opencode`.
-- `HEADLESS_OPENCODE_VERSION`: force OpenCode CLI compatibility mode (`1` or `2`). By default Headless auto-detects from `opencode --version` for local runs (failing closed if an installed binary fails, times out, or emits unparseable version output) and defaults to `1` for Docker/Modal unless set.
+- `HEADLESS_OPENCODE_VERSION`: force OpenCode CLI compatibility mode (`1`, `2`, or a specific semver such as `2.2.5`). By default Headless auto-detects from `opencode --version` for local runs (failing closed if an installed binary fails, times out, or emits unparseable version output) and defaults to `1` for Docker, Modal, or `--exec-wrapper` setups where `opencode` is absent from the host `PATH` unless set. One-shot runs pass `--archived` only on OpenCode `>= 2.2.6` (or bare `HEADLESS_OPENCODE_VERSION=2`).
 - `OPENCODE_DATA_HOME`, `XDG_DATA_HOME`, `OPENCODE_DB`: override where Headless reads `opencode.db` (supports both v1 `session`/`message`/`part` and v2 `session_v2`/`session_message`/`session_part` tables).
 - `PI_CODING_AGENT_BIN`: Pi CLI binary override. Defaults to `pi`.
 - `PI_CODING_AGENT_PROVIDER`: Pi provider override used when the Pi model value does not include `provider/model`.

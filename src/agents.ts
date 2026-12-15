@@ -16,9 +16,10 @@ import { commandFromCustom, resolveAcpCommand } from "./acp.js";
 import { BUILTIN_AGENT_DEFAULTS } from "./config.js";
 import { validateCodexProfileName } from "./codex-profile.js";
 import {
-  detectOpencodeMajorVersion,
+  detectOpencodeVersionInfo,
   formatOpencodeModel,
   type OpencodeMajorVersion,
+  type OpencodeVersionInfo,
 } from "./opencode-version.js";
 
 const agentOrder: AgentName[] = ["acp", "antigravity", "claude", "codex", "cursor", "gemini", "opencode", "pi", "sakana"];
@@ -286,8 +287,12 @@ function opencodeEnv(
   return allow === "read-only" ? { OPENCODE_CONFIG_CONTENT: opencodeReadOnlyConfig } : undefined;
 }
 
-function resolveOpencodeMajor(options: BuildOptions, binary: string, env: Env): OpencodeMajorVersion {
-  return options.opencodeVersion ?? detectOpencodeMajorVersion(binary, env);
+function resolveOpencodeVersion(options: BuildOptions, binary: string, env: Env): OpencodeVersionInfo {
+  if (options.opencodeVersionInfo) return options.opencodeVersionInfo;
+  if (options.opencodeVersion !== undefined) {
+    return { major: options.opencodeVersion, supportsArchived: options.opencodeVersion === 2 };
+  }
+  return detectOpencodeVersionInfo(binary, env);
 }
 
 function commandWithOptionalEnv(command: string, args: string[], env: Env | undefined): BuiltCommand {
@@ -713,7 +718,7 @@ function buildInteractiveGemini(options: BuildOptions, env: Env): BuiltCommand {
 
 function buildOpencode(options: BuildOptions, env: Env): BuiltCommand {
   const command = agentBinary("opencode", env);
-  const major = resolveOpencodeMajor(options, command, env);
+  const { major, supportsArchived } = resolveOpencodeVersion(options, command, env);
   const args = major === 2 ? ["run", "--standalone", "--format", "json"] : ["run", "--format", "json"];
   const { model, variant } = formatOpencodeModel(
     options.model ?? DEFAULT_OPENCODE_MODEL,
@@ -733,9 +738,9 @@ function buildOpencode(options: BuildOptions, env: Env): BuiltCommand {
   } else if (options.sessionMode === "new" && options.sessionAlias) {
     args.push("--title", options.sessionAlias);
   } else if (!options.sessionMode) {
-    // One-shot runs are ephemeral: archive in v2 to keep the session list clean and pass a static
+    // One-shot runs are ephemeral: archive in v2 (>= 2.2.6) to keep the session list clean and pass a static
     // title so OpenCode skips the extra LLM call to auto-generate one.
-    if (major === 2) {
+    if (supportsArchived) {
       args.push("--archived");
     }
     args.push("--title", "headless");
@@ -747,7 +752,7 @@ function buildOpencode(options: BuildOptions, env: Env): BuiltCommand {
 
 function buildInteractiveOpencode(options: BuildOptions, env: Env): BuiltCommand {
   const command = agentBinary("opencode", env);
-  const major = resolveOpencodeMajor(options, command, env);
+  const { major } = resolveOpencodeVersion(options, command, env);
   const rawModel = options.model ?? DEFAULT_OPENCODE_MODEL;
   if (major === 2) {
     const { model } = formatOpencodeModel(rawModel, options.reasoningEffort, 2);
@@ -766,7 +771,7 @@ function buildInteractiveOpencode(options: BuildOptions, env: Env): BuiltCommand
 
 export function buildInteractiveOpencodeRun(options: BuildOptions, env: Env = process.env): BuiltCommand {
   const command = agentBinary("opencode", env);
-  const major = resolveOpencodeMajor(options, command, env);
+  const { major } = resolveOpencodeVersion(options, command, env);
   if (major === 2) {
     const { model } = formatOpencodeModel(
       options.model ?? DEFAULT_OPENCODE_MODEL,

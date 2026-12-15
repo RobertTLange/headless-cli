@@ -125,7 +125,7 @@ import {
 import { forceKillWindowsProcessTree } from "./process-tree.js";
 import { compactOversizedTraceLine } from "./relevant-trace.js";
 import { OpencodeUsageAccumulator } from "./opencode-usage.js";
-import { detectOpencodeMajorVersion, type OpencodeMajorVersion } from "./opencode-version.js";
+import { detectOpencodeVersionInfo, type OpencodeMajorVersion, type OpencodeVersionInfo } from "./opencode-version.js";
 import { handleRunCommand as handleRunCommandImpl } from "./run-commands.js";
 import { handleCronCommand as handleCronCommandImpl, type CronCommand } from "./cron-commands.js";
 import { runCronDaemon } from "./cron.js";
@@ -1559,6 +1559,7 @@ function applySessionPlan(commandOptions: {
   fast?: boolean;
   reasoningEffort?: ReasoningEffort;
   opencodeVersion?: OpencodeMajorVersion;
+  opencodeVersionInfo?: OpencodeVersionInfo;
   timeoutSeconds?: number;
 }, plan: SessionPlan | undefined): typeof commandOptions & {
   sessionAlias?: string;
@@ -4510,16 +4511,17 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
     );
 
     const selectedAgent = parsed.agent;
-    let opencodeVersion: OpencodeMajorVersion | undefined;
+    let opencodeVersionInfo: OpencodeVersionInfo | undefined;
     if (selectedAgent === "opencode") {
       try {
-        opencodeVersion = detectOpencodeMajorVersion(agentBinary("opencode", env), env, {
+        opencodeVersionInfo = detectOpencodeVersionInfo(agentBinary("opencode", env), env, {
           probeBinary: !parsed.docker && !parsed.modal,
         });
       } catch (error) {
         throw toCliError(error);
       }
     }
+    const opencodeVersion = opencodeVersionInfo?.major;
     if (parsed.tmux) {
       const tmuxWaitWorkDir = cwd ?? process.cwd();
       const sessionName = parsed.sessionAlias
@@ -4873,6 +4875,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
       outputSchemaJson: outputSchema?.json,
       fast, reasoningEffort: configuredDefaults.reasoningEffort,
       opencodeVersion,
+      opencodeVersionInfo,
       timeoutSeconds: parsed.modal ? modalTimeoutSeconds : commandTimeoutSeconds,
     }, commandSessionPlan);
     const buildAttemptCommand = (attemptEnv: Env, options: BuildOptions): BuiltCommand => {

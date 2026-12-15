@@ -28,9 +28,12 @@ import {
 import {
   buildOpencodeVersionProbe,
   detectOpencodeMajorVersion,
+  detectOpencodeVersionInfo,
   formatOpencodeModel,
   parseConfiguredOpencodeVersion,
+  parseConfiguredOpencodeVersionInfo,
   parseOpencodeMajorVersion,
+  parseOpencodeVersionInfo,
   resolveOpencodeExecutable,
 } from "../src/opencode-version.ts";
 
@@ -61,6 +64,17 @@ test("OpenCode version parser handles v1, v2, noisy startup lines, and env overr
   assert.equal(parseConfiguredOpencodeVersion("v2"), 2);
   assert.equal(parseConfiguredOpencodeVersion("2.5.1"), 2);
   assert.throws(() => parseConfiguredOpencodeVersion("3"), /HEADLESS_OPENCODE_VERSION must be 1 or 2/);
+
+  assert.deepEqual(parseOpencodeVersionInfo("1.14.25\n"), { major: 1, supportsArchived: false });
+  assert.deepEqual(parseOpencodeVersionInfo("2.2.5\n"), { major: 2, supportsArchived: false });
+  assert.deepEqual(parseOpencodeVersionInfo("2.2.6\n"), { major: 2, supportsArchived: true });
+  assert.deepEqual(parseOpencodeVersionInfo("2.3.0\n"), { major: 2, supportsArchived: true });
+  assert.deepEqual(parseConfiguredOpencodeVersionInfo("2"), { major: 2, supportsArchived: true });
+  assert.deepEqual(parseConfiguredOpencodeVersionInfo("v2"), { major: 2, supportsArchived: true });
+  assert.deepEqual(parseConfiguredOpencodeVersionInfo("2.2"), { major: 2, supportsArchived: false });
+  assert.deepEqual(parseConfiguredOpencodeVersionInfo("2.2.5"), { major: 2, supportsArchived: false });
+  assert.deepEqual(parseConfiguredOpencodeVersionInfo("2.2.6"), { major: 2, supportsArchived: true });
+  assert.deepEqual(parseConfiguredOpencodeVersionInfo("2.5.1"), { major: 2, supportsArchived: true });
 });
 
 test("formatOpencodeModel keeps --variant in v1 and uses provider/model#variant in v2", () => {
@@ -293,6 +307,38 @@ test("CLI auto-detects installed OpenCode v2 binary for headless, tmux, and Dock
     assert.equal(
       headlessOut.join(""),
       "opencode run --standalone --format json --model 'openai/gpt-5.4#high' --auto --archived --title headless hi\n",
+    );
+
+    // OpenCode v2.2.0-v2.2.5 uses v2 syntax (--standalone, --auto, #variant) without --archived (added in v2.2.6).
+    const earlyV2BinDir = join(dir, "early-v2-bin");
+    mkdirSync(earlyV2BinDir);
+    writeExecutable(join(earlyV2BinDir, "opencode"), "#!/bin/sh\necho '2.2.5'\n");
+    const earlyV2Env = { HOME: dir, PATH: `${earlyV2BinDir}:${process.env.PATH ?? ""}` };
+    assert.deepEqual(detectOpencodeVersionInfo("opencode", earlyV2Env), { major: 2, supportsArchived: false });
+    const earlyV2Out: string[] = [];
+    assert.equal(
+      await runCli(
+        ["opencode", "--model", "openai/gpt-5.4", "--reasoning-effort", "high", "--prompt", "hi", "--print-command"],
+        { env: earlyV2Env, stdout: (t) => earlyV2Out.push(t) },
+      ),
+      0,
+    );
+    assert.equal(
+      earlyV2Out.join(""),
+      "opencode run --standalone --format json --model 'openai/gpt-5.4#high' --auto --title headless hi\n",
+    );
+
+    const envPinnedEarlyOut: string[] = [];
+    assert.equal(
+      await runCli(["opencode", "--prompt", "hi", "--print-command"], {
+        env: { ...env, HEADLESS_OPENCODE_VERSION: "2.2.5" },
+        stdout: (t) => envPinnedEarlyOut.push(t),
+      }),
+      0,
+    );
+    assert.equal(
+      envPinnedEarlyOut.join(""),
+      "opencode run --standalone --format json --model openai/gpt-5.4 --auto --title headless hi\n",
     );
 
     // Tmux mode in v2 supports reasoning effort without printing an unsupported warning.
