@@ -1,13 +1,15 @@
 # Changelog
 
-## TBD
+## 0.8.0 - 2026-12-15
 
 - Added Sakana Code (`sakana`) harness support: runs one-shot tasks via `sakana --model fugu-max [--effort <level>] [--yolo | --permission-mode read-only --deny-network] exec --json -` (prompt via stdin), parses its Codex-aligned JSONL output/errors/session IDs/usage under provider `sakana`, strips Sakana pragmas outside Markdown code fences, supports `SAKANA_CLI_BIN`/`SAKANA_BIN`/`SAKANA_MODEL`/`SAKANA_BASE_URL`/`SAKANA_REASONING_EFFORT`/`SAKANA_HOME`, tracks workspace transcripts under `<work-dir>/.sakana/sessions/<id>.jsonl` (excluding `.events.jsonl` sidecars) with tool-call and `terminal_failed` activity detection for `--tmux --wait`, forwards missing `SAKANA_*` env vars into pre-existing tmux servers via a private ephemeral loader, rejects one-shot `--session` until `sakana exec` supports resume, installs pinned `sakana` 0.2.1 in the Docker image, and adds `"sakana"` to the Python SDK `Agent` literal (#40).
-- Fixed `tmux set-buffer` calls in `--tmux` and `send` to terminate options with `--` so prompts starting with `-` are not parsed as tmux flags (#40).
 - Added OpenCode v2 support alongside OpenCode v1: auto-detects the installed `opencode` major version (including Windows `.cmd`/`.bat` shims, overrideable via `HEADLESS_OPENCODE_VERSION=1|2`), maps reasoning effort to `provider/model#variant`, runs with `--standalone` (preventing sandboxed runs from attaching to a host daemon) and `--auto` or default-deny read-only `permissions` rules, keeps `--tmux --wait` interactive via root TUI pinned `ses_` sessions, ignores non-fatal v2 `retry` events while formatting typed v2 errors, strips `#variant` during usage pricing lookups, and reads both v2 (`session_v2`, `session_message`, `session_part`) and legacy v1 SQLite tables across `OPENCODE_DB`, `OPENCODE_DATA_HOME`, and `XDG_DATA_HOME` including normalized Windows paths (#37, #39).
-- Fixed first-attempt `--timeout` accounting so millisecond ticks during setup cannot shorten the initial attempt's reported timeout (#39).
 - Added `--exec-wrapper <cmd>` and `HEADLESS_EXEC_WRAPPER` to wrap local agent execution in containment tools such as `bwrap`, `firejail`, or custom scripts across one-shot runs, `--tmux`, `run message`, `cron add`, and the Python SDK (`exec_wrapper`), failing closed when combined with `--docker` or `--modal` (#37, #38).
 - Unified agent binary resolution and added missing per-agent overrides for Codex (`CODEX_CLI_BIN`/`CODEX_BIN`), Gemini (`GEMINI_CLI_BIN`/`GEMINI_BIN`), and OpenCode (`OPENCODE_CLI_BIN`/`OPENCODE_BIN`) (#37, #38).
+- Updated Antigravity (`agy`) harness to emit `--output-format stream-json` in one-shot mode, parse `stream-json` output/session IDs/Gemini 4 usage, forward `--effort` directly, enforce plan mode alongside sandbox for `--allow read-only`, and detect Antigravity OAuth token files in `--check`.
+- Fixed `tmux set-buffer` calls in `--tmux` and `send` to terminate options with `--` so prompts starting with `-` are not parsed as tmux flags (#40).
+- Fixed first-attempt `--timeout` accounting so millisecond ticks during setup cannot shorten the initial attempt's reported timeout (#39).
+- Fixed Claude OAuth detection in `--check` to require `oauthAccount` in `.claude.json` before reporting OAuth auth.
 - Fixed Windows node-lock owner identity probing to use `[System.Diagnostics.Process]::GetProcessById` instead of cold-starting WMI/CIM, avoiding slow runner timeouts (#38).
 - Thanks to @ohpauleez for proposing and validating local execution-wrapper and OpenCode v2 support (#37).
 
