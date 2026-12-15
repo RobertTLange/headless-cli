@@ -230,26 +230,35 @@ test("OpenCode v2 command builders use #variant, --auto, --standalone read-only 
     "ses_abc123",
     "continue",
   ]);
-  const readOnlyConfig = JSON.parse(readOnly.env?.OPENCODE_CONFIG_CONTENT ?? "{}") as {
-    permissions?: Array<{ action: string; resource: string; effect: string }>;
-    policies?: Array<{ action: string; resource: string; effect: string }>;
-  };
-  assert.ok(Array.isArray(readOnlyConfig.permissions));
-  assert.deepEqual(readOnlyConfig.permissions?.[0], { action: "*", resource: "*", effect: "deny" });
-  assert.ok(readOnlyConfig.permissions?.some((rule) => rule.action === "read" && rule.resource === "*" && rule.effect === "allow"));
-  assert.ok(readOnlyConfig.permissions?.some((rule) => rule.action === "read" && rule.resource === "*.env" && rule.effect === "deny"));
-  assert.ok(readOnlyConfig.permissions?.some((rule) => rule.action === "read" && rule.resource === "*.env.*" && rule.effect === "deny"));
-  assert.ok(readOnlyConfig.permissions?.some((rule) => rule.action === "read" && rule.resource === "*.env.example" && rule.effect === "allow"));
-  assert.ok(readOnlyConfig.permissions?.some((rule) => rule.action === "grep" && rule.effect === "allow"));
-  assert.ok(readOnlyConfig.permissions?.some((rule) => rule.action === "glob" && rule.effect === "allow"));
-  assert.ok(Array.isArray(readOnlyConfig.policies));
-  assert.deepEqual(readOnlyConfig.policies?.[0], { action: "tool.use", resource: "*", effect: "deny" });
-  assert.ok(readOnlyConfig.policies?.some((rule) => rule.action === "tool.use" && rule.resource === "read:*" && rule.effect === "allow"));
-  assert.ok(readOnlyConfig.policies?.some((rule) => rule.action === "tool.use" && rule.resource === "read:*.env" && rule.effect === "deny"));
-  assert.ok(readOnlyConfig.policies?.some((rule) => rule.action === "tool.use" && rule.resource === "read:*.env.*" && rule.effect === "deny"));
-  assert.ok(readOnlyConfig.policies?.some((rule) => rule.action === "tool.use" && rule.resource === "read:*.env.example" && rule.effect === "allow"));
-  assert.ok(readOnlyConfig.policies?.some((rule) => rule.action === "tool.use" && rule.resource === "grep:*" && rule.effect === "allow"));
-  assert.ok(readOnlyConfig.policies?.some((rule) => rule.action === "tool.use" && rule.resource === "glob:*" && rule.effect === "allow"));
+  const expectedReadOnlyPermissions = [
+    { action: "*", resource: "*", effect: "deny" },
+    { action: "read", resource: "*", effect: "allow" },
+    { action: "read", resource: "*.env", effect: "deny" },
+    { action: "read", resource: "*.env.*", effect: "deny" },
+    { action: "read", resource: "*.env.example", effect: "allow" },
+    { action: "grep", resource: "*", effect: "allow" },
+    { action: "glob", resource: "*", effect: "allow" },
+    { action: "webfetch", resource: "*", effect: "allow" },
+    { action: "websearch", resource: "*", effect: "allow" },
+    { action: "codesearch", resource: "*", effect: "allow" },
+  ];
+  const expectedReadOnlyPolicies = [
+    { action: "tool.use", resource: "*", effect: "deny" },
+    { action: "tool.use", resource: "read:*", effect: "allow" },
+    { action: "tool.use", resource: "read:*.env", effect: "deny" },
+    { action: "tool.use", resource: "read:*.env.*", effect: "deny" },
+    { action: "tool.use", resource: "read:*.env.example", effect: "allow" },
+    { action: "tool.use", resource: "grep:*", effect: "allow" },
+    { action: "tool.use", resource: "glob:*", effect: "allow" },
+    { action: "tool.use", resource: "webfetch:*", effect: "allow" },
+    { action: "tool.use", resource: "websearch:*", effect: "allow" },
+    { action: "tool.use", resource: "codesearch:*", effect: "allow" },
+  ];
+  // Assert exact rule ordering (last-match-wins protects .env denials against broader read allow).
+  assert.deepEqual(JSON.parse(readOnly.env?.OPENCODE_CONFIG_CONTENT ?? "{}"), {
+    permissions: expectedReadOnlyPermissions,
+    policies: expectedReadOnlyPolicies,
+  });
 
   // Interactive v2 read-only combines model, permissions, and tool.use policies in OPENCODE_CONFIG_CONTENT.
   const interactiveReadOnly = buildInteractiveAgentCommand(
@@ -257,14 +266,24 @@ test("OpenCode v2 command builders use #variant, --auto, --standalone read-only 
     { prompt: "inspect", model: "openai/gpt-5.4", allow: "read-only" },
     v2Env,
   );
-  const interactiveReadOnlyConfig = JSON.parse(interactiveReadOnly.env?.OPENCODE_CONFIG_CONTENT ?? "{}") as {
-    model?: string;
-    permissions?: Array<{ action: string; resource: string; effect: string }>;
-    policies?: Array<{ action: string; resource: string; effect: string }>;
-  };
-  assert.equal(interactiveReadOnlyConfig.model, "openai/gpt-5.4");
-  assert.deepEqual(interactiveReadOnlyConfig.permissions?.[0], { action: "*", resource: "*", effect: "deny" });
-  assert.deepEqual(interactiveReadOnlyConfig.policies?.[0], { action: "tool.use", resource: "*", effect: "deny" });
+  assert.deepEqual(interactiveReadOnly.args, ["--standalone"]);
+  assert.deepEqual(JSON.parse(interactiveReadOnly.env?.OPENCODE_CONFIG_CONTENT ?? "{}"), {
+    model: "openai/gpt-5.4",
+    permissions: expectedReadOnlyPermissions,
+    policies: expectedReadOnlyPolicies,
+  });
+
+  // Interactive wait run in v2 also enforces ordered read-only permissions and policies.
+  const interactiveWaitReadOnly = buildInteractiveOpencodeRun(
+    { prompt: "inspect", model: "openai/gpt-5.4", allow: "read-only", sessionMode: "new", sessionId: "ses_ro123" },
+    v2Env,
+  );
+  assert.deepEqual(interactiveWaitReadOnly.args, ["--standalone", "--session", "ses_ro123", "--prompt", "inspect"]);
+  assert.deepEqual(JSON.parse(interactiveWaitReadOnly.env?.OPENCODE_CONFIG_CONTENT ?? "{}"), {
+    model: "openai/gpt-5.4",
+    permissions: expectedReadOnlyPermissions,
+    policies: expectedReadOnlyPolicies,
+  });
 
   // Interactive root command in v2 does not accept --model; it passes model via OPENCODE_CONFIG_CONTENT with --standalone.
   const interactive = buildInteractiveAgentCommand(
