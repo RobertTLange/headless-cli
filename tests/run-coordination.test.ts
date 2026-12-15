@@ -1495,6 +1495,10 @@ test("run message --async logs child stderr before marking failure", async () =>
     const stderrText = readFileSync(stderrLog, "utf8");
     assert.match(stderrText, /child boom before logging/);
     assert.match(stderrText, /async child exited with code 9/);
+    await waitFor(
+      () => !existsSync(nodeLockPath(env, "auth", "worker-1"))
+        && !existsSync(`${nodeLockPath(env, "auth", "worker-1")}.owner`),
+    );
   } finally {
     rmSync(dir, { force: true, recursive: true });
   }
@@ -1557,6 +1561,10 @@ test("run message --async uses HEADLESS_BIN for detached child invocations", asy
     assert.deepEqual(calls[0].slice(0, 7), ["codex", "--role", "worker", "--coordination", "oneshot", "--run", "auth"]);
     assert.equal(calls[0].includes("--fast"), true);
     assert.equal(calls.length, 1);
+    await waitFor(
+      () => !existsSync(nodeLockPath(env, "auth", "worker-1"))
+        && !existsSync(`${nodeLockPath(env, "auth", "worker-1")}.owner`),
+    );
   } finally {
     rmSync(dir, { force: true, recursive: true });
   }
