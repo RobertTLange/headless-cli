@@ -158,7 +158,7 @@ test("CLI send accepts named headless tmux sessions", async () => {
     });
 
     assert.equal(code, 0);
-    assert.deepEqual(readTmuxCalls(captureFile)[0], ["set-buffer", "-b", "headless-codex-work-send", "hello"]);
+    assert.deepEqual(readTmuxCalls(captureFile)[0], ["set-buffer", "-b", "headless-codex-work-send", "--", "hello"]);
   } finally {
     rmSync(dir, { force: true, recursive: true });
   }

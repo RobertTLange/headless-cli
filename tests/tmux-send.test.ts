@@ -42,7 +42,7 @@ test("CLI send pastes a prompt into an existing headless tmux session", async ()
 
     assert.equal(code, 0);
     assert.deepEqual(readTmuxCalls(captureFile), [
-      ["set-buffer", "-b", "headless-codex-123-send", "hello world"],
+      ["set-buffer", "-b", "headless-codex-123-send", "--", "hello world"],
       ["paste-buffer", "-d", "-b", "headless-codex-123-send", "-t", "headless-codex-123"],
       ["send-keys", "-t", "headless-codex-123", "Enter"],
     ]);
@@ -71,6 +71,7 @@ test("CLI send preserves multiline prompt-file text through the tmux buffer", as
       "set-buffer",
       "-b",
       "headless-claude-456-send",
+      "--",
       "line one\nline two",
     ]);
   } finally {
@@ -93,7 +94,7 @@ test("CLI send reads prompt from piped stdin", async () => {
     });
 
     assert.equal(code, 0);
-    assert.deepEqual(readTmuxCalls(captureFile)[0], ["set-buffer", "-b", "headless-pi-789-send", "from stdin"]);
+    assert.deepEqual(readTmuxCalls(captureFile)[0], ["set-buffer", "-b", "headless-pi-789-send", "--", "from stdin"]);
   } finally {
     rmSync(dir, { force: true, recursive: true });
   }
@@ -109,7 +110,7 @@ test("CLI send --print-command prints tmux commands without executing them", asy
   assert.equal(
     stdout.join(""),
     [
-      "tmux set-buffer -b headless-opencode-321-send 'hello world'",
+      "tmux set-buffer -b headless-opencode-321-send -- 'hello world'",
       "tmux paste-buffer -d -b headless-opencode-321-send -t headless-opencode-321",
       "tmux send-keys -t headless-opencode-321 Enter",
       "",

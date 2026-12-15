@@ -833,7 +833,7 @@ function sakanaModel(options: Pick<BuildOptions, "model">, env: Env): string {
 
 function withSakanaAllow(args: string[], allow: AllowMode | undefined): string[] {
   if (allow === "read-only") {
-    return [...args, "--permission-mode", "read-only"];
+    return [...args, "--permission-mode", "read-only", "--deny-network"];
   }
   return allow === "yolo" || allow === undefined ? [...args, "--yolo"] : args;
 }

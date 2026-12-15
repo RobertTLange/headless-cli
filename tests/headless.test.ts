@@ -5566,7 +5566,7 @@ test("CLI codex --tmux --session --wait reuses stored claim identity without a m
           "    '',",
           "  ].join('\\n'));",
           "}",
-          "if (args[0] === 'set-buffer') fs.writeFileSync(process.env.HEADLESS_TMUX_BUFFER, args[3]);",
+          "if (args[0] === 'set-buffer') fs.writeFileSync(process.env.HEADLESS_TMUX_BUFFER, args.at(-1));",
           "if (args[0] === 'send-keys' && args.at(-1) === 'Enter' && fs.existsSync(process.env.HEADLESS_TMUX_BUFFER)) {",
           "  const prompt = fs.readFileSync(process.env.HEADLESS_TMUX_BUFFER, 'utf8');",
           "  fs.appendFileSync(process.env.HEADLESS_TRANSCRIPT, [",
@@ -5664,7 +5664,7 @@ test("CLI --tmux --session --wait ignores stale native session ids without tmux 
           "const fs = require('node:fs');",
           "const args = process.argv.slice(2);",
           "if (args[0] === 'has-session') process.exit(fs.existsSync(process.env.HEADLESS_TMUX_ACTIVE) ? 0 : 1);",
-          "if (args[0] === 'set-buffer') fs.writeFileSync(process.env.HEADLESS_TMUX_BUFFER, args[3]);",
+          "if (args[0] === 'set-buffer') fs.writeFileSync(process.env.HEADLESS_TMUX_BUFFER, args.at(-1));",
           "if (args[0] === 'send-keys' && args.at(-1) === 'Enter') {",
           "  const prompt = fs.readFileSync(process.env.HEADLESS_TMUX_BUFFER, 'utf8');",
           "  fs.appendFileSync(process.env.HEADLESS_TRANSCRIPT, [",
@@ -6040,7 +6040,7 @@ test("CLI --tmux --session starts or sends to a named tmux session", async () =>
     assert.deepEqual(calls[1].slice(0, 4), ["new-session", "-d", "-s", "headless-codex-work"]);
     assert.match(calls[1][6], /--profile research/);
     assert.equal(readStoredSession(env, "codex", "work")?.profile, "research");
-    assert.deepEqual(calls.at(-3), ["set-buffer", "-b", "headless-codex-work-send", "again"]);
+    assert.deepEqual(calls.at(-3), ["set-buffer", "-b", "headless-codex-work-send", "--", "again"]);
     assert.deepEqual(calls.at(-1), ["send-keys", "-t", "headless-codex-work", "Enter"]);
   } finally {
     rmSync(dir, { force: true, recursive: true });
@@ -6175,7 +6175,7 @@ test("CLI --tmux sends Enter after launching opencode prompt", async () => {
     assert.deepEqual(calls, [
       ["new-session", "-d", "-s", sessionName, "-c", dir, "opencode --model oc-model --dangerously-skip-permissions"],
       ["send-keys", "-t", sessionName, "Space", "BSpace"],
-      ["set-buffer", "-b", `${sessionName}-prompt`, "hello world"],
+      ["set-buffer", "-b", `${sessionName}-prompt`, "--", "hello world"],
       ["paste-buffer", "-d", "-b", `${sessionName}-prompt`, "-t", sessionName],
       ["send-keys", "-t", sessionName, "Enter"],
     ]);
@@ -6225,7 +6225,7 @@ test("CLI --tmux sends Enter after launching Antigravity prompt", async () => {
     assert.deepEqual(calls, [
       ["new-session", "-d", "-s", sessionName, "-c", dir, "agy --dangerously-skip-permissions"],
       ["send-keys", "-t", sessionName, "Space", "BSpace"],
-      ["set-buffer", "-b", `${sessionName}-prompt`, "hello world"],
+      ["set-buffer", "-b", `${sessionName}-prompt`, "--", "hello world"],
       ["paste-buffer", "-d", "-b", `${sessionName}-prompt`, "-t", sessionName],
       ["send-keys", "-t", sessionName, "Enter"],
     ]);
@@ -6359,7 +6359,7 @@ test("CLI --tmux --print-command includes opencode Enter submit command", async 
   assert.equal(code, 0);
   assert.match(stdout.join(""), /^tmux new-session -d -s headless-opencode-\d+ -c /);
   assert.match(stdout.join(""), /\ntmux send-keys -t headless-opencode-\d+ Space BSpace\n/);
-  assert.match(stdout.join(""), /\ntmux set-buffer -b headless-opencode-\d+-prompt 'hello world'\n/);
+  assert.match(stdout.join(""), /\ntmux set-buffer -b headless-opencode-\d+-prompt -- 'hello world'\n/);
   assert.match(stdout.join(""), /\ntmux paste-buffer -d -b headless-opencode-\d+-prompt -t headless-opencode-\d+\n/);
   assert.match(stdout.join(""), /\ntmux send-keys -t headless-opencode-\d+ Enter\n$/);
 });
@@ -6379,7 +6379,7 @@ test("CLI --tmux --print-command includes Antigravity Enter submit command", asy
   assert.equal(code, 0);
   assert.match(stdout.join(""), /^tmux new-session -d -s headless-antigravity-\d+ -c /);
   assert.match(stdout.join(""), /\ntmux send-keys -t headless-antigravity-\d+ Space BSpace\n/);
-  assert.match(stdout.join(""), /\ntmux set-buffer -b headless-antigravity-\d+-prompt 'hello world'\n/);
+  assert.match(stdout.join(""), /\ntmux set-buffer -b headless-antigravity-\d+-prompt -- 'hello world'\n/);
   assert.match(stdout.join(""), /\ntmux paste-buffer -d -b headless-antigravity-\d+-prompt -t headless-antigravity-\d+\n/);
   assert.match(stdout.join(""), /\ntmux send-keys -t headless-antigravity-\d+ Enter\n$/);
 });

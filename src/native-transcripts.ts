@@ -1,4 +1,16 @@
-import { closeSync, constants, existsSync, lstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  readSync,
+  readdirSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 
 import {
@@ -176,11 +188,46 @@ export function nativeTranscriptIncludesText(transcript: NativeTranscript | unde
   return transcript.kind === "sqlite" ? openCodeTranscriptIncludesText(transcript, text) : readTranscriptSlice(transcript).includes(text);
 }
 
+const maxTranscriptSliceBytes = 64 * 1024 * 1024;
+const maxSakanaSessionDirEntries = 10_000;
+
+export function pathBasename(path: string): string {
+  return path.split(/[\\/]/).at(-1) ?? "";
+}
+
+export function readSafeTranscriptSlice(transcript: NativeTranscript): string {
+  const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+  let descriptor: number;
+  try {
+    descriptor = openSync(transcript.path, flags);
+  } catch {
+    return "";
+  }
+  try {
+    const stat = fstatSync(descriptor);
+    if (!stat.isFile()) return "";
+    const fileSize = stat.size;
+    const rawStart = Math.max(0, Math.min(transcript.startOffset ?? 0, fileSize));
+    const rawEnd = Math.max(rawStart, Math.min(transcript.endOffset ?? fileSize, fileSize));
+    const totalLength = rawEnd - rawStart;
+    if (totalLength <= 0) return "";
+    const readLength = Math.min(totalLength, maxTranscriptSliceBytes);
+    const readStart = rawEnd - readLength;
+    const buffer = Buffer.allocUnsafe(readLength);
+    let offset = 0;
+    while (offset < readLength) {
+      const bytesRead = readSync(descriptor, buffer, offset, readLength - offset, readStart + offset);
+      if (bytesRead <= 0) break;
+      offset += bytesRead;
+    }
+    return buffer.subarray(0, offset).toString("utf8");
+  } finally {
+    closeSync(descriptor);
+  }
+}
+
 function readTranscriptSlice(transcript: NativeTranscript): string {
-  const bytes = readFileSync(transcript.path);
-  const start = transcript.startOffset ?? 0;
-  const end = transcript.endOffset ?? bytes.length;
-  return bytes.subarray(start, end).toString("utf8");
+  return readSafeTranscriptSlice(transcript);
 }
 
 function indexOpenCodeCompletion(transcript: NativeTranscript): string {
@@ -255,7 +302,7 @@ function sakanaSessionsRoot(workspace: string): string {
   return join(workspace, ".sakana", "sessions");
 }
 
-function isValidSakanaSessionId(value: string): boolean {
+export function isValidSakanaSessionId(value: string): boolean {
   return /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(value) && !value.endsWith(".events");
 }
 
@@ -280,7 +327,7 @@ function safeSakanaSessionsDir(workspace: string): string | undefined {
   }
 }
 
-function sakanaTranscriptPath(nativeId: string, workDir: string | undefined): string | undefined {
+export function sakanaTranscriptPath(nativeId: string, workDir: string | undefined): string | undefined {
   if (!isValidSakanaSessionId(nativeId)) return undefined;
   const workspace = realWorkspace(workDir);
   if (!workspace) return undefined;
@@ -300,11 +347,35 @@ function sakanaTranscriptPath(nativeId: string, workDir: string | undefined): st
 function latestSakanaTranscripts(workspace: string, partial: Partial<NativeTranscript>): string[] {
   const sessionsDir = safeSakanaSessionsDir(workspace);
   if (!sessionsDir) return [];
-  return latestFiles(sessionsDir, partial).filter((path) => {
-    if (path.endsWith(".events.jsonl")) return false;
-    const name = path.split("/").at(-1)?.replace(/\.jsonl$/, "") ?? "";
-    return isValidSakanaSessionId(name);
-  });
+  const startedAtMs = partial.startedAt ? Date.parse(partial.startedAt) : Number.NaN;
+  const files: Array<{ path: string; mtimeMs: number }> = [];
+  let entries;
+  try {
+    entries = readdirSync(sessionsDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  let seen = 0;
+  for (const entry of entries) {
+    seen += 1;
+    if (seen > maxSakanaSessionDirEntries) break;
+    if (!entry.isFile() || entry.isSymbolicLink()) continue;
+    if (!entry.name.endsWith(".jsonl") || entry.name.endsWith(".events.jsonl")) continue;
+    const name = entry.name.slice(0, -".jsonl".length);
+    if (!isValidSakanaSessionId(name)) continue;
+    const candidate = join(sessionsDir, entry.name);
+    try {
+      const stat = lstatSync(candidate);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > maxTranscriptSliceBytes) continue;
+      if (Number.isFinite(startedAtMs) && stat.mtimeMs < startedAtMs) continue;
+      files.push({ path: candidate, mtimeMs: stat.mtimeMs });
+    } catch {
+      continue;
+    }
+  }
+  return files
+    .sort((left, right) => right.mtimeMs - left.mtimeMs || right.path.localeCompare(left.path))
+    .map((file) => file.path);
 }
 
 function geminiProjectSlot(root: string, workspace: string, dockerSession = false): string {
@@ -591,14 +662,14 @@ function asString(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
-function nativeIdFromPath(agent: AgentName, path: string): string | undefined {
+export function nativeIdFromPath(agent: AgentName, path: string): string | undefined {
   if (agent === "antigravity") {
-    const parts = path.split("/");
+    const parts = path.split(/[\\/]/);
     const brainIndex = parts.lastIndexOf("brain");
     const nativeId = brainIndex >= 0 ? parts[brainIndex + 1] : undefined;
     return nativeId && /^[A-Za-z0-9_.:-]+$/.test(nativeId) ? nativeId : undefined;
   }
-  const name = path.split("/").at(-1)?.replace(/\.jsonl$/, "");
+  const name = pathBasename(path).replace(/\.jsonl$/, "");
   if (!name) return undefined;
   if (agent === "codex") {
     const match = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(name);

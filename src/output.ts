@@ -295,7 +295,9 @@ function formatErrorRecord(record: JsonRecord): string {
     asString(source.message).trim() ||
     asString(data.message).trim() ||
     asString(record.message).trim() ||
-    asString(record.text).trim();
+    asString(record.text).trim() ||
+    asString(record.error).trim() ||
+    asString(record.error_code).trim();
 
   if (name && message) return `${name}: ${message}`;
   return message || name;
@@ -312,8 +314,35 @@ function hasClaudeErrorResult(values: unknown[]): boolean {
   return resultRecords.at(-1)?.is_error === true;
 }
 
+function isSakanaTurnFailureType(rowType: string): boolean {
+  return rowType === "turn.failed" || rowType === "turn_failed";
+}
+
+function hasSakanaTerminalError(values: unknown[]): boolean {
+  const records = values.flatMap(flattenRecords);
+  for (let index = records.length - 1; index >= 0; index -= 1) {
+    const record = records[index];
+    if (!record) continue;
+    const rowType = asString(record.type).trim().toLowerCase();
+    if (
+      rowType === "token_usage" ||
+      rowType === "middleware" ||
+      rowType === "compaction" ||
+      rowType === "queue" ||
+      rowType === "accepted"
+    ) {
+      continue;
+    }
+    return isSakanaTurnFailureType(rowType);
+  }
+  return false;
+}
+
 export function isTerminalAgentError(agent: AgentName, stdout: string): boolean {
-  return agent === "claude" && hasClaudeErrorResult(parseJsonValues(stdout));
+  const values = parseJsonValues(stdout);
+  if (agent === "claude") return hasClaudeErrorResult(values);
+  if (agent === "sakana") return hasSakanaTerminalError(values);
+  return false;
 }
 
 function extractAntigravityRecordError(record: JsonRecord): string {
@@ -361,7 +390,7 @@ export function extractAgentError(agent: AgentName, stdout: string): string {
     if (agent === "opencode" && rowType === "retry") {
       continue;
     }
-    if (rowType !== "error" && Object.keys(asRecord(record.error)).length === 0) {
+    if (rowType !== "error" && !isSakanaTurnFailureType(rowType) && Object.keys(asRecord(record.error)).length === 0) {
       continue;
     }
 
@@ -443,28 +472,35 @@ function extractAntigravityFinalMessage(stdout: string): string {
   return latest;
 }
 
-export function stripSakanaPragmas(text: string): string {
+function stripSakanaPragmasOutsideFences(text: string): string {
   const chunks: string[] = [];
   let pos = 0;
+  let endOffset = -1;
   while (pos < text.length) {
     const start = text.indexOf("<!--", pos);
     if (start === -1) {
       chunks.push(text.slice(pos));
       break;
     }
-    const endOffset = text.indexOf("-->", start + 4);
+    if (endOffset < start + 4) {
+      endOffset = text.indexOf("-->", start + 4);
+    }
     if (endOffset === -1) {
       chunks.push(text.slice(pos));
       break;
     }
-    const nestedStart = text.indexOf("<!--", start + 4);
-    if (nestedStart !== -1 && nestedStart < endOffset) {
-      chunks.push(text.slice(pos, nestedStart));
-      pos = nestedStart;
-      continue;
+    const body = text.slice(start + 4, endOffset);
+    const isPragma = body.trimStart().startsWith("pragma[");
+    if (!isPragma) {
+      const nestedStart = text.indexOf("<!--", start + 4);
+      if (nestedStart !== -1 && nestedStart < endOffset) {
+        chunks.push(text.slice(pos, nestedStart));
+        pos = nestedStart;
+        continue;
+      }
     }
     const end = endOffset + 3;
-    if (text.slice(start + 4, endOffset).trimStart().startsWith("pragma[")) {
+    if (isPragma) {
       const prefix = text.slice(pos, start);
       if (prefix) {
         chunks.push(prefix.trimEnd());
@@ -476,7 +512,70 @@ export function stripSakanaPragmas(text: string): string {
     }
     pos = end;
   }
-  return chunks.join("").trim();
+  return chunks.join("");
+}
+
+export function stripSakanaPragmas(text: string): string {
+  if (!text.includes("<!--")) return text.trim();
+  const segments: Array<{ fenced: boolean; text: string }> = [];
+  let fenceChar: "`" | "~" | undefined;
+  let fenceLen = 0;
+  let buffer = "";
+  const flush = (fenced: boolean) => {
+    if (!buffer) return;
+    segments.push({ fenced, text: buffer });
+    buffer = "";
+  };
+  let lineStart = 0;
+  while (lineStart < text.length) {
+    const nl = text.indexOf("\n", lineStart);
+    const lineEnd = nl === -1 ? text.length : nl + 1;
+    const line = text.slice(lineStart, lineEnd);
+    const trimmedLine = line.replace(/\r?\n$/, "");
+    if (!fenceChar) {
+      const openMatch = /^ {0,3}(`{3,}|~{3,})/.exec(trimmedLine);
+      if (openMatch?.[1]) {
+        const marker = openMatch[1];
+        const ch = marker[0] as "`" | "~";
+        // Backtick info strings may not contain backticks (CommonMark).
+        const rest = trimmedLine.slice(openMatch[0].length);
+        if (ch === "~" || !rest.includes("`")) {
+          flush(false);
+          fenceChar = ch;
+          fenceLen = marker.length;
+          buffer = line;
+          lineStart = lineEnd;
+          continue;
+        }
+      }
+      buffer += line;
+    } else {
+      buffer += line;
+      const closeMatch = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(trimmedLine);
+      if (closeMatch?.[1] && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
+        flush(true);
+        fenceChar = undefined;
+        fenceLen = 0;
+      }
+    }
+    lineStart = lineEnd;
+  }
+  flush(Boolean(fenceChar));
+
+  const out: string[] = [];
+  for (const segment of segments) {
+    if (segment.fenced) {
+      out.push(segment.text);
+      continue;
+    }
+    const stripped = stripSakanaPragmasOutsideFences(segment.text);
+    if (stripped === "" && segment.text !== "" && out.length > 0) {
+      out[out.length - 1] = (out[out.length - 1] ?? "").trimEnd();
+    } else {
+      out.push(stripped);
+    }
+  }
+  return out.join("").trim();
 }
 
 export function extractFinalMessage(agent: AgentName, stdout: string): string {
@@ -485,7 +584,7 @@ export function extractFinalMessage(agent: AgentName, stdout: string): string {
   }
 
   const values = parseJsonValues(stdout);
-  if (agent === "claude" && hasClaudeErrorResult(values)) {
+  if ((agent === "claude" && hasClaudeErrorResult(values)) || (agent === "sakana" && hasSakanaTerminalError(values))) {
     return "";
   }
   if (agent === "gemini") {
@@ -493,9 +592,11 @@ export function extractFinalMessage(agent: AgentName, stdout: string): string {
     if (deltaMessage) return deltaMessage;
   }
 
-  const candidates = values.flatMap((value) => collectCandidates(value, agent));
-  const finalMessage = candidates.at(-1)?.trim() ?? "";
-  return agent === "sakana" ? stripSakanaPragmas(finalMessage) : finalMessage;
+  const candidates = values
+    .flatMap((value) => collectCandidates(value, agent))
+    .map((candidate) => (agent === "sakana" ? stripSakanaPragmas(candidate) : candidate.trim()))
+    .filter(Boolean);
+  return candidates.at(-1) ?? "";
 }
 
 export function extractNativeSessionId(agent: AgentName, stdout: string): string {

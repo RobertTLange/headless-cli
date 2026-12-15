@@ -3,6 +3,7 @@
 import {
   closeSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   openSync,
@@ -104,13 +105,16 @@ import { modelsDevCachePath } from "./models-dev.js";
 import {
   deriveNativeTranscriptActivity,
   indexNativeAssistantCompletion,
+  isValidSakanaSessionId,
   nativeTranscriptIncludesText,
   nativeTranscriptKey,
+  pathBasename,
   resolveLatestNativeTranscript,
   resolveLatestNativeTranscripts,
   resolveNativeTranscript,
   resolveOpencodeTranscriptByTitle,
   resolvePiTranscriptInDir,
+  sakanaTranscriptPath,
 } from "./native-transcripts.js";
 import {
   acquireDockerSessionLock,
@@ -146,7 +150,7 @@ import {
   writeStoredTmuxSession,
   type StoredTmuxWaitStrategy,
 } from "./sessions.js";
-import { quoteCommand } from "./shell.js";
+import { quoteArg, quoteCommand } from "./shell.js";
 import {
   SDK_PROTOCOL_VERSION,
   SdkTraceWriter,
@@ -2231,7 +2235,7 @@ function tmuxPromptInput(
       delayMs: wakeDelayMs,
     },
     {
-      command: { command: "tmux", args: ["set-buffer", "-b", promptBuffer, prompt] },
+      command: { command: "tmux", args: ["set-buffer", "-b", promptBuffer, "--", prompt] },
       delayMs: pasteDelayMs,
     },
     {
@@ -2477,7 +2481,7 @@ function buildTmuxSendCommands(sessionName: string, prompt: string): TmuxSendCom
   return {
     sessionName,
     commands: [
-      { command: "tmux", args: ["set-buffer", "-b", promptBuffer, prompt] },
+      { command: "tmux", args: ["set-buffer", "-b", promptBuffer, "--", prompt] },
       { command: "tmux", args: ["paste-buffer", "-d", "-b", promptBuffer, "-t", sessionName] },
       { command: "tmux", args: ["send-keys", "-t", sessionName, "Enter"] },
     ],
@@ -2729,6 +2733,82 @@ async function waitForDelay(ms: number): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+const sakanaTmuxForwardedEnvNames = [
+  "SAKANA_API_KEY",
+  "SAKANA_BASE_URL",
+  "SAKANA_HOME",
+  "SAKANA_MODEL",
+  "SAKANA_REASONING_EFFORT",
+  "SAKANA_DISABLE_AUTOUPDATE",
+] as const;
+
+function readRunningTmuxServerGlobalEnv(env: Env): Map<string, string> | undefined {
+  const result = spawnSync("tmux", ["show-environment", "-g"], {
+    env: env as NodeJS.ProcessEnv,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+    timeout: 2000,
+  });
+  if (result.status !== 0) return undefined;
+  const serverEnv = new Map<string, string>();
+  for (const line of `${result.stdout ?? ""}`.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("-")) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    serverEnv.set(trimmed.slice(0, eq), trimmed.slice(eq + 1));
+  }
+  return serverEnv;
+}
+
+function prepareTmuxServerEnvCommand(
+  agent: AgentName,
+  command: BuiltCommand,
+  env: Env,
+): { command: BuiltCommand; cleanup: () => void } {
+  const noop = () => {};
+  if (agent !== "sakana" || process.platform === "win32") {
+    return { command, cleanup: noop };
+  }
+  const serverEnv = readRunningTmuxServerGlobalEnv(env);
+  if (!serverEnv) {
+    return { command, cleanup: noop };
+  }
+  const forwarded: Array<[string, string]> = [];
+  for (const name of sakanaTmuxForwardedEnvNames) {
+    const value = env[name];
+    if (value !== undefined && value !== "" && serverEnv.get(name) !== value) {
+      forwarded.push([name, value]);
+    }
+  }
+  if (forwarded.length === 0) {
+    return { command, cleanup: noop };
+  }
+  for (const [key, value] of Object.entries(command.env ?? {})) {
+    if (value !== undefined && /^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+      forwarded.push([key, value]);
+    }
+  }
+  const dir = mkdtempSync(join(tmpdir(), "headless-tmux-env-"));
+  const envFile = join(dir, "env.sh");
+  const lines = forwarded.map(([key, value]) => `export ${key}=${quoteArg(value)}`);
+  writeFileSync(envFile, `${lines.join("\n")}\n`, { mode: 0o600 });
+  return {
+    command: {
+      command: "sh",
+      args: [
+        "-c",
+        '. "$1"; rm -f "$1"; rmdir "$(dirname "$1")" 2>/dev/null || true; shift; exec "$@"',
+        "headless-tmux-env",
+        envFile,
+        command.command,
+        ...command.args,
+      ],
+    },
+    cleanup: () => rmSync(dir, { force: true, recursive: true }),
+  };
+}
+
 async function executeTmuxCommands(
   commands: TmuxCommands,
   cwd: string | undefined,
@@ -2804,6 +2884,9 @@ function finalMessageFromTerminalTranscript(
 ): string {
   if (!transcript) return "";
   const activity = deriveNativeTranscriptActivity(agent, transcript, { terminalDonePrecedence: true });
+  if (activity?.reason === "terminal_failed") {
+    throw new CliError(`${agent} error: ${activity.message ?? "turn failed"}`);
+  }
   if (activity?.reason !== "terminal_done") return "";
   return activity.message ?? indexNativeAssistantCompletion(agent, transcript)?.message ?? "";
 }
@@ -2828,14 +2911,34 @@ function claimedTranscript(
   snapshot: TmuxWaitSnapshot,
 ): ReturnType<typeof resolveLatestNativeTranscripts>[number] | undefined {
   const claimedPath = snapshot.strategy.kind === "claim" ? snapshot.strategy.claimed : undefined;
-  if (claimedPath && existsSync(claimedPath)) {
-    return {
-      kind: "jsonl",
-      path: claimedPath,
-      sessionId: claimedNativeIdFromPath(agent, claimedPath),
-      startedAt: snapshot.startedAt,
-      endOffset: statSync(claimedPath).size,
-    };
+  if (claimedPath) {
+    if (agent === "sakana") {
+      const nativeId = claimedNativeIdFromPath("sakana", claimedPath);
+      const validated = nativeId ? sakanaTranscriptPath(nativeId, workDir) : undefined;
+      if (!validated || validated !== claimedPath) return undefined;
+      try {
+        const stat = lstatSync(validated);
+        if (!stat.isFile() || stat.isSymbolicLink()) return undefined;
+        return {
+          kind: "jsonl",
+          path: validated,
+          sessionId: nativeId,
+          startedAt: snapshot.startedAt,
+          endOffset: stat.size,
+        };
+      } catch {
+        return undefined;
+      }
+    }
+    if (existsSync(claimedPath)) {
+      return {
+        kind: "jsonl",
+        path: claimedPath,
+        sessionId: claimedNativeIdFromPath(agent, claimedPath),
+        startedAt: snapshot.startedAt,
+        endOffset: statSync(claimedPath).size,
+      };
+    }
   }
   return resolveLatestNativeTranscripts(agent, workDir, env, { startedAt: snapshot.startedAt }, 20, claimTranscriptOptions(agent)).find((candidate) =>
     !snapshot.transcripts.has(tmuxWaitTranscriptIdentity(candidate)),
@@ -2844,20 +2947,20 @@ function claimedTranscript(
 
 function claimedNativeIdFromPath(agent: AgentName, path: string): string | undefined {
   if (agent === "antigravity") {
-    const parts = path.split("/");
+    const parts = path.split(/[\\/]/);
     const brainIndex = parts.lastIndexOf("brain");
     const nativeId = brainIndex >= 0 ? parts[brainIndex + 1] : undefined;
     return nativeId && /^[A-Za-z0-9_.:-]+$/.test(nativeId) ? nativeId : undefined;
   }
   if (agent === "codex") {
-    const name = path.split("/").at(-1)?.replace(/\.jsonl$/, "");
+    const name = pathBasename(path).replace(/\.jsonl$/, "");
     if (!name) return undefined;
     const match = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(name);
     return match?.[1] ?? name;
   }
   if (agent === "sakana") {
-    const name = path.split("/").at(-1)?.replace(/\.jsonl$/, "");
-    return name && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) && !name.endsWith(".events") ? name : undefined;
+    const name = pathBasename(path).replace(/\.jsonl$/, "");
+    return isValidSakanaSessionId(name) ? name : undefined;
   }
   return undefined;
 }
@@ -2904,9 +3007,10 @@ async function waitForTmuxFinalMessage(
   env: Env,
   snapshot: TmuxWaitSnapshot,
   timeoutSeconds: number | undefined,
+  deadlineMs?: number,
 ): Promise<string> {
   const intervalMs = parseDelayMs(env.HEADLESS_TMUX_WAIT_INTERVAL_MS, 1000);
-  const deadline = timeoutSeconds === undefined ? undefined : Date.now() + timeoutSeconds * 1000;
+  const deadline = deadlineMs ?? (timeoutSeconds === undefined ? undefined : Date.now() + timeoutSeconds * 1000);
   while (true) {
     const message = readTmuxFinalMessage(agent, workDir, env, snapshot);
     if (message) return message;
@@ -3077,9 +3181,10 @@ async function claimNewTranscriptPath(
   env: Env,
   snapshot: TmuxWaitSnapshot,
   timeoutSeconds: number | undefined,
+  deadlineMs?: number,
 ): Promise<string | undefined> {
   const intervalMs = parseDelayMs(env.HEADLESS_TMUX_WAIT_INTERVAL_MS, 1000);
-  const deadline = timeoutSeconds === undefined ? undefined : Date.now() + timeoutSeconds * 1000;
+  const deadline = deadlineMs ?? (timeoutSeconds === undefined ? undefined : Date.now() + timeoutSeconds * 1000);
   while (true) {
     const fresh = resolveLatestNativeTranscripts(agent, workDir, env, { startedAt: snapshot.startedAt }, 20, claimTranscriptOptions(agent)).find(
       (candidate) => !snapshot.transcripts.has(tmuxWaitTranscriptIdentity(candidate)),
@@ -4546,91 +4651,137 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
         trustCursorWorkspace(cwd, env);
       }
 
+      const preparedTmuxCommand = prepareTmuxServerEnvCommand(selectedAgent, tmuxCommand, env);
+      const launchTmuxCommands =
+        preparedTmuxCommand.command === tmuxCommand
+          ? tmuxCommands
+          : buildTmuxCommands(selectedAgent, preparedTmuxCommand.command, tmuxPrompt, cwd, env, tmuxNamePart, {
+              pastePrompt: !(selectedAgent === "opencode" && parsed.wait),
+            });
+
       // The claim tier holds a short launch lock until a brand-new transcript
       // appears, then releases before the long wait.
       const claimLock =
         waitPlan?.strategy.kind === "claim"
-          ? acquireLaunchLock(env, parsed.agent, claimLockScope(parsed.agent, tmuxWaitWorkDir))
+          ? acquireLaunchLock(env, selectedAgent, claimLockScope(selectedAgent, tmuxWaitWorkDir))
           : undefined;
-      const waitSnapshot = waitPlan
-        ? createTmuxWaitSnapshot(parsed.agent, tmuxWaitWorkDir, env, waitPlan.strategy)
-        : undefined;
-      const { value, deleteCode } = await withTmuxDeletion(
-        tmuxCommands.sessionName,
-        env,
-        stderr,
-        parsed.delete,
-        async () => {
-          let code: number;
-          try {
-            code = await executeTmuxCommands(tmuxCommands, cwd, env, stderr);
-            if (code === 0 && waitSnapshot?.strategy.kind === "claim") {
-              const claimed = await claimNewTranscriptPath(
-                selectedAgent,
-                tmuxCommands.sessionName,
-                tmuxWaitWorkDir,
-                env,
-                waitSnapshot,
-                commandTimeoutSeconds,
-              );
-              if (claimed) waitSnapshot.strategy = { kind: "claim", claimed };
-            }
-          } finally {
-            claimLock?.release();
-          }
-          const tmuxWaitStrategy = waitSnapshot ? storedTmuxWaitStrategy(waitSnapshot.strategy) : undefined;
-          if (code === 0 && parsed.sessionAlias && (profile || tmuxWaitStrategy) && sessionStorePath(env)) {
-            writeStoredTmuxSession(env, {
-              agent: selectedAgent,
-              alias: parsed.sessionAlias,
-              profile,
-              tmuxWaitStrategy,
-              workDir: cwd,
-            });
-          }
-          if (parsed.runId && parsed.role && nodeId) {
-            if (code === 0) {
-              registerNode(env, {
-                runId: parsed.runId,
-                nodeId,
-                role: parsed.role,
-                agent: selectedAgent,
-                coordination,
-                status: "busy",
-                dependsOn: parsed.dependsOn,
-                planned: true,
-                allow,
-                model: configuredDefaults.model,
-                profile,
-                fast,
-                reasoningEffort: configuredDefaults.reasoningEffort,
-                workDir: cwd ?? process.cwd(),
-                sessionAlias: parsed.sessionAlias ?? parsed.tmuxName ?? nodeId,
-                tmuxSessionName: tmuxCommands.sessionName,
-              });
-            } else {
-              updateNodeStatus(env, parsed.runId, nodeId, "failed", `tmux command exited with code ${code}`);
-            }
-          }
-          let finalMessage: string | undefined;
-          if (code === 0 && waitSnapshot) {
-            stderr(`tmux session: ${tmuxCommands.sessionName}\n`);
-            stderr(`attach: ${quoteCommand(buildTmuxAttachCommand(tmuxCommands.sessionName).command)}\n`);
-            finalMessage = await waitForTmuxFinalMessage(
-              selectedAgent,
-              tmuxCommands.sessionName,
-              tmuxWaitWorkDir,
-              env,
-              waitSnapshot,
-              commandTimeoutSeconds,
-            );
-            if (parsed.runId && parsed.role && nodeId) {
-              updateNodeStatus(env, parsed.runId, nodeId, "idle", finalMessage);
-            }
-          }
-          return { code, finalMessage };
-        },
-      );
+      let claimReleased = false;
+      const releaseClaimLock = () => {
+        if (!claimReleased) {
+          claimReleased = true;
+          claimLock?.release();
+        }
+      };
+      let waitSnapshot: TmuxWaitSnapshot | undefined;
+      const { value, deleteCode } = await (async () => {
+        try {
+          waitSnapshot = waitPlan
+            ? createTmuxWaitSnapshot(selectedAgent, tmuxWaitWorkDir, env, waitPlan.strategy)
+            : undefined;
+          return await withTmuxDeletion(
+            launchTmuxCommands.sessionName,
+            env,
+            stderr,
+            parsed.delete,
+            async () => {
+              let code: number;
+              let waitDeadlineMs: number | undefined;
+              try {
+                code = await executeTmuxCommands(launchTmuxCommands, cwd, env, stderr);
+                if (code !== 0) {
+                  preparedTmuxCommand.cleanup();
+                }
+                if (code === 0 && waitSnapshot) {
+                  waitDeadlineMs =
+                    commandTimeoutSeconds !== undefined ? Date.now() + commandTimeoutSeconds * 1000 : undefined;
+                }
+                if (code === 0 && waitSnapshot?.strategy.kind === "claim") {
+                  const claimed = await claimNewTranscriptPath(
+                    selectedAgent,
+                    launchTmuxCommands.sessionName,
+                    tmuxWaitWorkDir,
+                    env,
+                    waitSnapshot,
+                    commandTimeoutSeconds,
+                    waitDeadlineMs,
+                  );
+                  if (claimed) waitSnapshot.strategy = { kind: "claim", claimed };
+                }
+              } catch (error) {
+                preparedTmuxCommand.cleanup();
+                throw error;
+              } finally {
+                releaseClaimLock();
+              }
+              const tmuxWaitStrategy = waitSnapshot ? storedTmuxWaitStrategy(waitSnapshot.strategy) : undefined;
+              if (code === 0 && parsed.sessionAlias && (profile || tmuxWaitStrategy) && sessionStorePath(env)) {
+                writeStoredTmuxSession(env, {
+                  agent: selectedAgent,
+                  alias: parsed.sessionAlias,
+                  profile,
+                  tmuxWaitStrategy,
+                  workDir: cwd,
+                });
+              }
+              if (parsed.runId && parsed.role && nodeId) {
+                if (code === 0) {
+                  registerNode(env, {
+                    runId: parsed.runId,
+                    nodeId,
+                    role: parsed.role,
+                    agent: selectedAgent,
+                    coordination,
+                    status: "busy",
+                    dependsOn: parsed.dependsOn,
+                    planned: true,
+                    allow,
+                    model: configuredDefaults.model,
+                    profile,
+                    fast,
+                    reasoningEffort: configuredDefaults.reasoningEffort,
+                    workDir: cwd ?? process.cwd(),
+                    sessionAlias: parsed.sessionAlias ?? parsed.tmuxName ?? nodeId,
+                    tmuxSessionName: launchTmuxCommands.sessionName,
+                  });
+                } else {
+                  updateNodeStatus(env, parsed.runId, nodeId, "failed", `tmux command exited with code ${code}`);
+                }
+              }
+              let finalMessage: string | undefined;
+              if (code === 0 && waitSnapshot) {
+                stderr(`tmux session: ${launchTmuxCommands.sessionName}\n`);
+                stderr(`attach: ${quoteCommand(buildTmuxAttachCommand(launchTmuxCommands.sessionName).command)}\n`);
+                try {
+                  finalMessage = await waitForTmuxFinalMessage(
+                    selectedAgent,
+                    launchTmuxCommands.sessionName,
+                    tmuxWaitWorkDir,
+                    env,
+                    waitSnapshot,
+                    commandTimeoutSeconds,
+                    waitDeadlineMs,
+                  );
+                } catch (error) {
+                  if (parsed.runId && parsed.role && nodeId) {
+                    const detail = error instanceof Error ? error.message : String(error);
+                    updateNodeStatus(env, parsed.runId, nodeId, "failed", detail);
+                  }
+                  throw error;
+                }
+                if (parsed.runId && parsed.role && nodeId) {
+                  updateNodeStatus(env, parsed.runId, nodeId, "idle", finalMessage);
+                }
+              }
+              return { code, finalMessage };
+            },
+          );
+        } catch (error) {
+          preparedTmuxCommand.cleanup();
+          throw error;
+        } finally {
+          releaseClaimLock();
+        }
+      })();
       if (value.finalMessage !== undefined) {
         stdout(`${value.finalMessage}\n`);
         return deleteCode;

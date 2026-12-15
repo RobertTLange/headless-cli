@@ -101,7 +101,7 @@ test("builds read-only commands for supported agents", () => {
 
   assert.deepEqual(buildAgentCommand("sakana", { prompt: "hello", allow: "read-only" }, {}), {
     command: "sakana",
-    args: ["--model", "fugu-max", "--permission-mode", "read-only", "exec", "--json", "-"],
+    args: ["--model", "fugu-max", "--permission-mode", "read-only", "--deny-network", "exec", "--json", "-"],
     stdinText: "hello",
   });
 });

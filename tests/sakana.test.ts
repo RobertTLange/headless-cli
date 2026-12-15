@@ -45,7 +45,7 @@ test("builds Sakana one-shot and interactive commands", () => {
     ),
     {
       command: "sakana",
-      args: ["--model", "fugu-ultra", "--effort", "xhigh", "--permission-mode", "read-only", "exec", "--json", "-"],
+      args: ["--model", "fugu-ultra", "--effort", "xhigh", "--permission-mode", "read-only", "--deny-network", "exec", "--json", "-"],
       stdinFile: "/tmp/task.md",
     },
   );
@@ -75,7 +75,7 @@ test("builds Sakana one-shot and interactive commands", () => {
     ),
     {
       command: "sakana",
-      args: ["--model", "fugu-max", "--permission-mode", "read-only", "resume", "0001795543200-00c0ffee"],
+      args: ["--model", "fugu-max", "--permission-mode", "read-only", "--deny-network", "resume", "0001795543200-00c0ffee"],
     },
   );
 
@@ -125,7 +125,7 @@ test("rejects one-shot --session and session coordination for sakana while allow
     assert.equal(tmuxCode, 0);
     const lines = tmuxStdout.join("").trim().split("\n");
     assert.match(lines[0] ?? "", /tmux new-session -d -s headless-sakana-work .*sakana --model fugu-max --yolo/);
-    assert.match(lines.join("\n"), /tmux set-buffer -b headless-sakana-work-prompt 'hello sakana'/);
+    assert.match(lines.join("\n"), /tmux set-buffer -b headless-sakana-work-prompt -- 'hello sakana'/);
     assert.match(lines.join("\n"), /tmux paste-buffer -d -b headless-sakana-work-prompt -t headless-sakana-work/);
   } finally {
     rmSync(dir, { force: true, recursive: true });
@@ -156,6 +156,7 @@ reasoning_effort = "xhigh"
     mkdirSync(workDir, { recursive: true });
     writeFileSync(join(home, ".sakana", "config.toml"), "[runtime.client]\nweb_search = true\n");
     writeFileSync(join(home, ".sakana", "credentials.json"), '{"version":1,"credentials":{"sakana":"secret"}}\n');
+    writeFileSync(join(home, ".sakana", "providers.json"), '{"providers":[]}\n');
     writeFileSync(join(sakanaHome, "credentials.json"), '{"version":1,"credentials":{"sakana":"secret"}}\n');
     writeExecutable(join(binDir, "sakana"), "#!/bin/sh\necho 'sakana 0.2.1'\n");
 
@@ -460,7 +461,7 @@ test("hardens Sakana pragma stripping, activity failure states, symlinks, sessio
       nowMs: nowMs + 2000,
     });
     assert.equal(failedActivity?.status, "idle");
-    assert.equal(failedActivity?.reason, "terminal_done");
+    assert.equal(failedActivity?.reason, "terminal_failed");
     assert.equal(failedActivity?.message, "rate limited");
 
     // Mixed-agent --team sakana/worker with session coordination fails up front.
@@ -486,13 +487,17 @@ test("hardens Sakana pragma stripping, activity failure states, symlinks, sessio
     assert.equal(cfg.data.model, "fugu-max");
     assert.deepEqual(cfg.data.seedPaths, [".sakana/config.toml", ".sakana/credentials.json", ".sakana/providers.json"]);
 
-    for (const argv of [
-      ["sakana", "--fast", "--prompt", "hi", "--print-command"],
-      ["sakana", "--profile", "p", "--prompt", "hi", "--print-command"],
-      ["sakana", "--allow", "none", "--prompt", "hi", "--print-command"],
-    ]) {
+    const schemaPath = join(dir, "schema.json");
+    writeFileSync(schemaPath, '{"type":"object","properties":{"ok":{"type":"boolean"}}}\n');
+    for (const [argv, pattern] of [
+      [["sakana", "--fast", "--prompt", "hi", "--print-command"], /--fast is supported only by claude and codex/],
+      [["sakana", "--profile", "p", "--prompt", "hi", "--print-command"], /--profile is supported only by codex/],
+      [["sakana", "--allow", "none", "--prompt", "hi", "--print-command"], /--allow none is supported only by claude and codex/],
+      [["sakana", "--output-schema", schemaPath, "--prompt", "hi", "--print-command"], /--output-schema can only be used with one-shot claude or codex runs/],
+    ] as const) {
       const err: string[] = [];
-      assert.equal(await runCli(argv, { env: { HOME: home }, stderr: (text) => err.push(text) }), 2);
+      assert.equal(await runCli([...argv], { env: { HOME: home }, stderr: (text) => err.push(text) }), 2);
+      assert.match(err.join(""), pattern);
     }
 
     const cronDir = join(dir, "cron");

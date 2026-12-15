@@ -265,7 +265,14 @@ function reconcileTmuxRunNodes(env: Env, runId: string): void {
     claimedTranscripts.add(nativeTranscriptKey(transcript));
     const activity = deriveNativeTranscriptActivity(node.agent, transcript);
     if (!activity) continue;
-    const status = activity.status === "running" ? "busy" : activity.status === "waiting_input" ? "waiting" : "idle";
+    const status =
+      activity.reason === "terminal_failed"
+        ? "failed"
+        : activity.status === "running"
+          ? "busy"
+          : activity.status === "waiting_input"
+            ? "waiting"
+            : "idle";
     if (status === node.status && (!activity.message || activity.message === node.lastMessage)) continue;
     updateNodeStatus(env, runId, node.nodeId, status, activity.message);
   }

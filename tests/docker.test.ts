@@ -34,12 +34,17 @@ test("Dockerfile exposes Cursor agent from a non-root path", () => {
   assert.match(dockerfile, /ARG AGY_VERSION=\d+\.\d+\.\d+/);
   assert.match(dockerfile, /ARG AGY_SHA256_AMD64=[a-f0-9]{64}/);
   assert.match(dockerfile, /ARG AGY_SHA256_ARM64=[a-f0-9]{64}/);
+  assert.match(dockerfile, /ARG SAKANA_VERSION=\d+\.\d+\.\d+/);
+  assert.match(dockerfile, /ARG SAKANA_SHA256_AMD64=[a-f0-9]{64}/);
+  assert.match(dockerfile, /ARG SAKANA_SHA256_ARM64=[a-f0-9]{64}/);
   assert.match(dockerfile, /sha256sum -c -/);
   assert.match(dockerfile, /ln -sf \/opt\/cursor-agent\/cursor-agent \/usr\/local\/bin\/cursor-agent/);
   assert.match(dockerfile, /ln -sf \/usr\/local\/bin\/cursor-agent \/usr\/local\/bin\/agent/);
   assert.match(dockerfile, /github\.com\/google-antigravity\/antigravity-cli\/releases\/download/);
   assert.match(dockerfile, /install -m 0755 \/tmp\/antigravity \/usr\/local\/bin\/agy/);
+  assert.match(dockerfile, /install -m 0755 \/tmp\/sakana \/usr\/local\/bin\/sakana/);
   assert.match(dockerfile, /ENV AGY_CLI_DISABLE_AUTO_UPDATE=true/);
+  assert.match(dockerfile, /ENV SAKANA_DISABLE_AUTOUPDATE=1/);
 });
 
 test("Dockerfile links published images to the source repository", () => {
