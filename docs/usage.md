@@ -24,10 +24,11 @@ printf "Review this diff" | headless pi --model claude-opus
 | `gemini` | `gemini --model gemini-3.1-pro-preview --skip-trust -p ... --output-format stream-json --approval-mode yolo` |
 | `opencode` | v1: `opencode run --format json --model openai/gpt-5.4 [--variant <effort>] --dangerously-skip-permissions ...`; v2: `opencode run --standalone --format json --model openai/gpt-5.4[#<effort>] --auto ...` |
 | `pi` | `pi --no-session --mode json --provider openai-codex --model gpt-5.5 --tools read,bash,edit,write ...` |
+| `sakana` | `sakana --model fugu-max --yolo exec --json -` (prompt via stdin) |
 
-When no agent is specified, Headless selects the first installed agent in this order: `codex`, `claude`, `pi`, `opencode`, `gemini`, `antigravity`, `cursor`. ACP-compatible agents are explicit-only: use `headless acp --acp-agent ...` or `headless acp --acp-command ...`.
+When no agent is specified, Headless selects the first installed agent in this order: `codex`, `claude`, `pi`, `opencode`, `gemini`, `antigravity`, `cursor`, `sakana`. ACP-compatible agents are explicit-only: use `headless acp --acp-agent ...` or `headless acp --acp-command ...`.
 
-When both `--model` and `--profile` are omitted, Headless defaults Codex to `gpt-5.5`. With `--profile`, Codex uses the profile's model unless `--model`, `CODEX_MODEL`, or Headless configuration supplies an explicit override. Headless defaults Claude to `claude-opus-4-6`, Cursor to the `gpt-5.5` family with medium effort, Gemini to `gemini-3.1-pro-preview`, OpenCode to `openai/gpt-5.4`, and Pi to `openai-codex/gpt-5.5`. Antigravity has no built-in Headless model default; pass one of the names reported by `agy models` with `--model` when you want a per-run override.
+When both `--model` and `--profile` are omitted, Headless defaults Codex to `gpt-5.5`. With `--profile`, Codex uses the profile's model unless `--model`, `CODEX_MODEL`, or Headless configuration supplies an explicit override. Headless defaults Claude to `claude-opus-4-6`, Cursor to the `gpt-5.5` family with medium effort, Gemini to `gemini-3.1-pro-preview`, OpenCode to `openai/gpt-5.4`, Pi to `openai-codex/gpt-5.5`, and Sakana Code to `fugu-max`. Antigravity has no built-in Headless model default; pass one of the names reported by `agy models` with `--model` when you want a per-run override.
 
 ## ACP Agents
 
@@ -67,7 +68,7 @@ Pass `--output-schema <path>` to have the final message follow a JSON Schema fil
 headless claude --allow none --output-schema schema.json --model claude-haiku-5-5 --prompt-file task.md
 ```
 
-Pass `--reasoning-effort low|medium|high|xhigh` or `--effort low|medium|high|xhigh` to request a normalized reasoning effort for agents with native support. Claude receives `--effort`, Codex receives `model_reasoning_effort`, Cursor combines the model family and effort into Cursor's model variant string, OpenCode receives `--variant` in one-shot mode, and Pi receives `--thinking`. Docker and Modal inherit the same one-shot command. In tmux mode, Claude, Codex, Cursor, and Pi receive their interactive effort flags. Antigravity, Gemini, and OpenCode tmux currently accept the option, leave the command unchanged, and print a warning.
+Pass `--reasoning-effort low|medium|high|xhigh` or `--effort low|medium|high|xhigh` to request a normalized reasoning effort for agents with native support. Claude receives `--effort`, Codex receives `model_reasoning_effort`, Cursor combines the model family and effort into Cursor's model variant string, OpenCode receives `--variant` in one-shot mode, Pi receives `--thinking`, and Sakana Code receives `--effort` (Fugu models accept `high` or `xhigh`). Docker and Modal inherit the same one-shot command. In tmux mode, Claude, Codex, Cursor, Pi, and Sakana Code receive their interactive effort flags. Antigravity, Gemini, and OpenCode tmux currently accept the option, leave the command unchanged, and print a warning.
 
 Fast mode is off by default and is controlled per invocation, not through `~/.headless/config.toml`. Pass `--fast` to opt into the provider's native Fast mode for Codex or Claude; other agents reject the flag. Headless explicitly sends Codex `service_tier="default"` or `service_tier="fast"`, and Claude `fastMode: false` or `true`, so an inherited provider config cannot silently enable Fast mode. The same option works for Docker, Modal, tmux, and `cron add` runs.
 
@@ -159,7 +160,9 @@ headless codex --prompt "Continue the fix" --session bughunt
 
 For Antigravity, Headless stores the native conversation id from `~/.gemini/antigravity-cli/brain/<conversation-id>/transcript.jsonl` after the first successful run and resumes with `agy --conversation <conversation-id>`.
 
-Pass `--tmux` to create a detached interactive session named `headless-<agent>-<pid>`, start the selected agent with the prompt as its initial message, print an attach command, and exit. Pass `--wait` with `--tmux` to wait until the agent's native transcript reports completion, then print the final assistant message. `--wait` identifies this run's transcript without altering the executed prompt, using each harness's native mechanism: Claude and Gemini pin a caller-assigned `--session-id`, Cursor mints and resumes a session id, OpenCode tags the session with a unique title, Pi isolates the run in its own `--session-dir`, and Antigravity/Codex claim the brand-new native transcript under a short per-(agent, working-directory) launch lock so concurrent runs in the same directory never pick up each other's transcript. Set `HEADLESS_TMUX_WAIT_FORCE_MARKER=1` to fall back to the legacy behavior of appending a single-line marker comment to the prompt for supported transcript-backed agents. Add `--delete` to kill the tmux session after that final message is captured. Pass `--name <name>` for a stable managed session name. Pass `--session <name>` for start-or-send behavior: if `headless-<agent>-<name>` is active, Headless sends the prompt there; otherwise it starts that named session.
+For Sakana Code, `sakana exec` does not yet support session resume, so one-shot `--session` (and `session` coordination in multi-agent runs) is rejected up front. Use `--tmux --session <name>` (or `--coordination tmux` / `oneshot`) instead; Headless claims the workspace transcript at `<work-dir>/.sakana/sessions/<id>.jsonl` under a launch lock and supports `sakana resume <id>` in interactive mode.
+
+Pass `--tmux` to create a detached interactive session named `headless-<agent>-<pid>`, start the selected agent with the prompt as its initial message, print an attach command, and exit. Pass `--wait` with `--tmux` to wait until the agent's native transcript reports completion, then print the final assistant message. `--wait` identifies this run's transcript without altering the executed prompt, using each harness's native mechanism: Claude and Gemini pin a caller-assigned `--session-id`, Cursor mints and resumes a session id, OpenCode tags the session with a unique title, Pi isolates the run in its own `--session-dir`, and Antigravity/Codex/Sakana claim the brand-new native transcript under a short per-(agent, working-directory) launch lock so concurrent runs in the same directory never pick up each other's transcript. Set `HEADLESS_TMUX_WAIT_FORCE_MARKER=1` to fall back to the legacy behavior of appending a single-line marker comment to the prompt for supported transcript-backed agents. Add `--delete` to kill the tmux session after that final message is captured. Pass `--name <name>` for a stable managed session name. Pass `--session <name>` for start-or-send behavior: if `headless-<agent>-<name>` is active, Headless sends the prompt there; otherwise it starts that named session.
 
 ```bash
 headless claude --prompt-file task.md --work-dir /path/to/project --tmux
@@ -269,7 +272,7 @@ Notes:
 - `--exec-wrapper` and `HEADLESS_EXEC_WRAPPER` cannot be combined with `--docker` or `--modal`.
 - Non-execution commands such as `--check`, `--list`, and `docker doctor` ignore `HEADLESS_EXEC_WRAPPER`.
 - If your wrapper isolates `$HOME` or bind-mounts a restricted filesystem, ensure the wrapper exposes any agent credentials, runtime toolchains, `--output-schema` file, or session directories required by the run.
-- For per-agent binary overrides (such as pointing a single harness at a custom binary or shim), set `CODEX_CLI_BIN` / `CODEX_BIN`, `CLAUDE_CODE_BIN` / `CLAUDE_BIN`, `GEMINI_CLI_BIN` / `GEMINI_BIN`, `OPENCODE_CLI_BIN` / `OPENCODE_BIN`, `ANTIGRAVITY_CLI_BIN` / `AGY_CLI_BIN`, `CURSOR_CLI_BIN`, or `PI_CODING_AGENT_BIN`.
+- For per-agent binary overrides (such as pointing a single harness at a custom binary or shim), set `CODEX_CLI_BIN` / `CODEX_BIN`, `CLAUDE_CODE_BIN` / `CLAUDE_BIN`, `GEMINI_CLI_BIN` / `GEMINI_BIN`, `OPENCODE_CLI_BIN` / `OPENCODE_BIN`, `ANTIGRAVITY_CLI_BIN` / `AGY_CLI_BIN`, `CURSOR_CLI_BIN`, `PI_CODING_AGENT_BIN`, or `SAKANA_CLI_BIN` / `SAKANA_BIN`.
 
 ## User Defaults
 
@@ -280,12 +283,12 @@ mkdir -p ~/.headless
 cp config.toml.example ~/.headless/config.toml
 ```
 
-Supported general keys under `[general]` are `timeout_seconds`, `default_agent`, `coordination`, `run_status_interval_ms`, and `list_waiting_after_ms`. Supported agent sections are `[agents.antigravity]`, `[agents.claude]`, `[agents.codex]`, `[agents.cursor]`, `[agents.gemini]`, `[agents.opencode]`, and `[agents.pi]`; supported agent keys are `model` and `reasoning_effort`. Antigravity passes `model` through to `agy --model`, and accepts `reasoning_effort` for config compatibility but prints an unsupported warning during execution. ACP backend selection is controlled by `--acp-agent`, `--acp-command`, and the ACP environment variables rather than model defaults.
+Supported general keys under `[general]` are `timeout_seconds`, `default_agent`, `coordination`, `run_status_interval_ms`, and `list_waiting_after_ms`. Supported agent sections are `[agents.antigravity]`, `[agents.claude]`, `[agents.codex]`, `[agents.cursor]`, `[agents.gemini]`, `[agents.opencode]`, `[agents.pi]`, and `[agents.sakana]`; supported agent keys are `model` and `reasoning_effort`. Antigravity passes `model` through to `agy --model`, and accepts `reasoning_effort` for config compatibility but prints an unsupported warning during execution. ACP backend selection is controlled by `--acp-agent`, `--acp-command`, and the ACP environment variables rather than model defaults.
 
 Precedence:
 
 1. CLI flags, such as `--model`, `--reasoning-effort`, and `--timeout`.
-2. Existing provider environment model overrides for Codex and Pi, such as `CODEX_MODEL` and `PI_CODING_AGENT_MODEL`.
+2. Existing provider environment model overrides for Codex, Pi, and Sakana Code, such as `CODEX_MODEL`, `PI_CODING_AGENT_MODEL`, and `SAKANA_MODEL`.
 3. `~/.headless/config.toml`.
 4. Built-in defaults.
 
@@ -382,6 +385,11 @@ See [orchestration.md](orchestration.md) for `--role`, `--run`, `--node`, `--tea
 - `PI_CODING_AGENT_PROVIDER`: Pi provider override used when the Pi model value does not include `provider/model`.
 - `PI_CODING_AGENT_MODEL`: Pi model override when `--model` is omitted. Accepts `provider/model` or a bare model paired with `PI_CODING_AGENT_PROVIDER`.
 - `PI_CODING_AGENT_MODELS`: passed to Pi as `--models`.
+- `SAKANA_CLI_BIN`, `SAKANA_BIN`: Sakana Code CLI binary override. Defaults to `sakana`.
+- `SAKANA_MODEL`: Sakana Code model override when `--model` is omitted. Defaults to `fugu-max`.
+- `SAKANA_BASE_URL`: Sakana Code API base URL override (forwarded to Docker and Modal when set).
+- `SAKANA_REASONING_EFFORT`: Sakana Code default reasoning effort (forwarded to Docker and Modal when set).
+- `SAKANA_HOME`: Sakana Code config and credential directory override. Defaults to `~/.sakana`.
 - `HEADLESS_EXEC_WRAPPER`: local execution wrapper command prefix (for example `bwrap ... --` or `/path/to/wrapper`), overridden by `--exec-wrapper`. Set to an empty string to disable.
 - `HEADLESS_ACP_AGENT`: ACP registry id or name to resolve when running `headless acp`.
 - `HEADLESS_ACP_COMMAND`: custom ACP server command, for example `atlas alta agent run`.

@@ -39,6 +39,10 @@ model = "openai/gpt-5.4"
 model = "openai-codex/gpt-5.5"
 # reasoning_effort = "xhigh"
 
+[agents.sakana]
+model = "fugu-max"
+# reasoning_effort = "high" # Fugu models accept high or xhigh.
+
 [roles.orchestrator]
 # model = "gpt-5.5" # Optional. Inherits the selected agent model when omitted.
 reasoning_effort = "high"
