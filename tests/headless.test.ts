@@ -316,6 +316,8 @@ test("builds reasoning effort flags for supported agents", () => {
     "--variant",
     "medium",
     "--dangerously-skip-permissions",
+    "--title",
+    "headless",
     "hello",
   ]);
 
@@ -493,7 +495,7 @@ test("builds claude, cursor, gemini, opencode, and pi prompt commands", () => {
 
   assert.deepEqual(buildAgentCommand("opencode", { prompt: "hello", model: "oc-model" }, {}), {
     command: "opencode",
-    args: ["run", "--format", "json", "--model", "oc-model", "--dangerously-skip-permissions", "hello"],
+    args: ["run", "--format", "json", "--model", "oc-model", "--dangerously-skip-permissions", "--title", "headless", "hello"],
   });
 
   assert.deepEqual(buildAgentCommand("pi", { prompt: "hello", model: "pi-model" }, {}), {
@@ -1141,7 +1143,7 @@ test("CLI applies model and reasoning defaults from ~/.headless/config.toml", as
     assert.equal(opencodeCode, 0);
     assert.equal(
       stdout.join(""),
-      "opencode run --format json --model openai/gpt-5.5 --variant high --dangerously-skip-permissions hello\n",
+      "opencode run --format json --model openai/gpt-5.5 --variant high --dangerously-skip-permissions --title headless hello\n",
     );
 
     stdout.length = 0;
@@ -1200,7 +1202,7 @@ test("CLI flags override ~/.headless/config.toml defaults", async () => {
     assert.equal(code, 0);
     assert.equal(
       stdout.join(""),
-      "opencode run --format json --model openai/gpt-5.4 --variant low --dangerously-skip-permissions hello\n",
+      "opencode run --format json --model openai/gpt-5.4 --variant low --dangerously-skip-permissions --title headless hello\n",
     );
   } finally {
     rmSync(dir, { force: true, recursive: true });
@@ -1219,7 +1221,7 @@ test("CLI falls back to built-in defaults when ~/.headless/config.toml is missin
     assert.equal(code, 0);
     assert.equal(
       stdout.join(""),
-      "opencode run --format json --model openai/gpt-5.4 --dangerously-skip-permissions hello\n",
+      "opencode run --format json --model openai/gpt-5.4 --dangerously-skip-permissions --title headless hello\n",
     );
   } finally {
     rmSync(dir, { force: true, recursive: true });
@@ -1950,6 +1952,7 @@ test("CLI --json --usage preserves terminal usage from oversized JSON rows", asy
             binary,
             [
               "#!/usr/bin/env node",
+              "if (process.argv.includes('--version')) { process.stdout.write('1.14.25\\n'); process.exit(0); }",
               `const metadata = ${JSON.stringify(testCase.row)};`,
               "const row = { type: metadata.type, result: 'x'.repeat(300_000), ...metadata };",
               "process.stdout.write(JSON.stringify(row) + '\\n');",
@@ -2146,7 +2149,7 @@ test("CLI print-command reads argument-mode prompt files", async () => {
     assert.equal(code, 0);
     assert.equal(
       stdout.join(""),
-      "opencode run --format json --model openai/gpt-5.4 --dangerously-skip-permissions 'from file'\n",
+      "opencode run --format json --model openai/gpt-5.4 --dangerously-skip-permissions --title headless 'from file'\n",
     );
   } finally {
     rmSync(dir, { force: true, recursive: true });
@@ -3687,6 +3690,7 @@ test("CLI --json streams raw trace output for every provider", async () => {
           binary,
           [
             "#!/usr/bin/env node",
+            "if (process.argv.includes('--version')) { process.stdout.write('1.14.25\\n'); process.exit(0); }",
             `process.stdout.write(${JSON.stringify(firstChunk)});`,
             `setTimeout(() => { process.stdout.write(${JSON.stringify(secondChunk)}); }, 120);`,
             "",
@@ -4589,6 +4593,7 @@ test("CLI --usage reports OpenCode hard default model and sums completed steps",
         binary,
         [
           "#!/usr/bin/env node",
+          "if (process.argv.includes('--version')) { process.stdout.write('1.14.25\\n'); process.exit(0); }",
           "console.log(JSON.stringify({ role: 'assistant', parts: [{ type: 'text', text: 'final answer' }] }));",
           "console.log(JSON.stringify({ type: 'step_finish', part: { tokens: { input: 100, output: 10, reasoning: 5, cache: { read: 0, write: 0 } }, cost: 0.5 } }));",
           "console.log(JSON.stringify({ type: 'step_finish', part: { tokens: { input: 200, output: 20, reasoning: 10, cache: { read: 30, write: 4 } }, cost: 1 } }));",
@@ -7037,6 +7042,7 @@ test("CLI reports agent JSON error events before extraction failures", async () 
         binary,
         [
           "#!/usr/bin/env node",
+          "if (process.argv.includes('--version')) { process.stdout.write('1.14.25\\n'); process.exit(0); }",
           "console.log(JSON.stringify({ type: 'error', error: { name: 'ProviderAuthError', data: { providerID: 'gemini', message: 'missing api key' } } }));",
           "",
         ].join("\n"),
@@ -7068,6 +7074,7 @@ test("CLI reports agent JSON error events from nonzero exits", async () => {
         binary,
         [
           "#!/usr/bin/env node",
+          "if (process.argv.includes('--version')) { process.stdout.write('1.14.25\\n'); process.exit(0); }",
           "console.log(JSON.stringify({ type: 'error', error: { name: 'ProviderAuthError', data: { providerID: 'gemini', message: 'missing api key' } } }));",
           "process.exit(2);",
           "",
@@ -7132,6 +7139,7 @@ test("CLI executes fake binaries and propagates exit codes", async () => {
         binary,
         [
           "#!/usr/bin/env node",
+          "if (process.argv.includes('--version')) { process.stdout.write('1.14.25\\n'); process.exit(0); }",
           "const fs = require('node:fs');",
           "fs.writeFileSync(process.env.HEADLESS_CAPTURE, process.argv.slice(2).join('|'));",
           "process.exit(7);",
@@ -7149,7 +7157,7 @@ test("CLI executes fake binaries and propagates exit codes", async () => {
     assert.equal(code, 7);
     assert.equal(
       readFileSync(captureFile, "utf8"),
-      "run|--format|json|--model|openai/gpt-5.4|--dangerously-skip-permissions|hello",
+      "run|--format|json|--model|openai/gpt-5.4|--dangerously-skip-permissions|--title|headless|hello",
     );
   } finally {
     rmSync(dir, { force: true, recursive: true });

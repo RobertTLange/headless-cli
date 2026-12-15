@@ -16,9 +16,10 @@ import { commandFromCustom, resolveAcpCommand } from "./acp.js";
 import { BUILTIN_AGENT_DEFAULTS } from "./config.js";
 import { validateCodexProfileName } from "./codex-profile.js";
 import {
-  detectOpencodeMajorVersion,
+  detectOpencodeVersionInfo,
   formatOpencodeModel,
   type OpencodeMajorVersion,
+  type OpencodeVersionInfo,
 } from "./opencode-version.js";
 
 const agentOrder: AgentName[] = ["acp", "antigravity", "claude", "codex", "cursor", "gemini", "opencode", "pi", "sakana"];
@@ -110,8 +111,25 @@ const opencodeV2ReadOnlyPermissions = [
   { action: "websearch", resource: "*", effect: "allow" },
   { action: "codesearch", resource: "*", effect: "allow" },
 ];
+// Mirror read-only permissions with `tool.use` policies so per-agent permissions, subagents, saved approvals,
+// and extra tools cannot bypass read-only. Note: OpenCode v2 evaluates `policies` in reverse config-load order,
+// so OPENCODE_CONFIG_CONTENT policies sit at the lowest policy precedence (below user, project, OPENCODE_CONFIG,
+// well-known, and Console `policies`); use OS containment or host-level policy config for adversarial repositories.
+const opencodeV2ReadOnlyPolicies = [
+  { action: "tool.use", resource: "*", effect: "deny" },
+  { action: "tool.use", resource: "read:*", effect: "allow" },
+  { action: "tool.use", resource: "read:*.env", effect: "deny" },
+  { action: "tool.use", resource: "read:*.env.*", effect: "deny" },
+  { action: "tool.use", resource: "read:*.env.example", effect: "allow" },
+  { action: "tool.use", resource: "grep:*", effect: "allow" },
+  { action: "tool.use", resource: "glob:*", effect: "allow" },
+  { action: "tool.use", resource: "webfetch:*", effect: "allow" },
+  { action: "tool.use", resource: "websearch:*", effect: "allow" },
+  { action: "tool.use", resource: "codesearch:*", effect: "allow" },
+];
 const opencodeV2ReadOnlyConfig = JSON.stringify({
   permissions: opencodeV2ReadOnlyPermissions,
+  policies: opencodeV2ReadOnlyPolicies,
 });
 
 function withModel(args: string[], model: string | undefined): string[] {
@@ -212,6 +230,20 @@ export function cursorModel(options: Pick<BuildOptions, "model" | "reasoningEffo
   return cursorReasoningVariant(model, effort) ?? model;
 }
 
+export function opencodeModelSpec(modelSpec: string | undefined): { provider?: string; model: string } {
+  const rawModel = modelSpec ?? DEFAULT_OPENCODE_MODEL;
+  const hashIndex = rawModel.indexOf("#");
+  const withoutVariant = hashIndex > 0 ? rawModel.slice(0, hashIndex) : rawModel;
+  const slashIndex = withoutVariant.indexOf("/");
+  if (slashIndex > 0 && slashIndex < withoutVariant.length - 1) {
+    return {
+      provider: withoutVariant.slice(0, slashIndex),
+      model: withoutVariant.slice(slashIndex + 1),
+    };
+  }
+  return { model: withoutVariant };
+}
+
 export function piModelSpec(modelSpec: string | undefined, env: Env): { provider?: string; model: string } {
   const rawModel = modelSpec ?? env.PI_CODING_AGENT_MODEL ?? DEFAULT_PI_MODEL;
   const slashIndex = rawModel.indexOf("/");
@@ -242,7 +274,10 @@ function opencodeEnv(
   if (major === 2) {
     const config: Record<string, unknown> = {};
     if (model) config.model = model;
-    if (allow === "read-only") config.permissions = opencodeV2ReadOnlyPermissions;
+    if (allow === "read-only") {
+      config.permissions = opencodeV2ReadOnlyPermissions;
+      config.policies = opencodeV2ReadOnlyPolicies;
+    }
     if (Object.keys(config).length === 0) return undefined;
     return {
       OPENCODE_CONFIG_CONTENT:
@@ -252,8 +287,12 @@ function opencodeEnv(
   return allow === "read-only" ? { OPENCODE_CONFIG_CONTENT: opencodeReadOnlyConfig } : undefined;
 }
 
-function resolveOpencodeMajor(options: BuildOptions, binary: string, env: Env): OpencodeMajorVersion {
-  return options.opencodeVersion ?? detectOpencodeMajorVersion(binary, env);
+function resolveOpencodeVersion(options: BuildOptions, binary: string, env: Env): OpencodeVersionInfo {
+  if (options.opencodeVersionInfo) return options.opencodeVersionInfo;
+  if (options.opencodeVersion !== undefined) {
+    return { major: options.opencodeVersion, supportsArchived: options.opencodeVersion === 2 };
+  }
+  return detectOpencodeVersionInfo(binary, env);
 }
 
 function commandWithOptionalEnv(command: string, args: string[], env: Env | undefined): BuiltCommand {
@@ -679,7 +718,7 @@ function buildInteractiveGemini(options: BuildOptions, env: Env): BuiltCommand {
 
 function buildOpencode(options: BuildOptions, env: Env): BuiltCommand {
   const command = agentBinary("opencode", env);
-  const major = resolveOpencodeMajor(options, command, env);
+  const { major, supportsArchived } = resolveOpencodeVersion(options, command, env);
   const args = major === 2 ? ["run", "--standalone", "--format", "json"] : ["run", "--format", "json"];
   const { model, variant } = formatOpencodeModel(
     options.model ?? DEFAULT_OPENCODE_MODEL,
@@ -698,6 +737,13 @@ function buildOpencode(options: BuildOptions, env: Env): BuiltCommand {
     args.push("--session", options.sessionId);
   } else if (options.sessionMode === "new" && options.sessionAlias) {
     args.push("--title", options.sessionAlias);
+  } else if (!options.sessionMode) {
+    // One-shot runs are ephemeral: archive in v2 (>= 2.2.6) to keep the session list clean and pass a static
+    // title so OpenCode skips the extra LLM call to auto-generate one.
+    if (supportsArchived) {
+      args.push("--archived");
+    }
+    args.push("--title", "headless");
   }
   args.push(options.prompt);
 
@@ -706,7 +752,7 @@ function buildOpencode(options: BuildOptions, env: Env): BuiltCommand {
 
 function buildInteractiveOpencode(options: BuildOptions, env: Env): BuiltCommand {
   const command = agentBinary("opencode", env);
-  const major = resolveOpencodeMajor(options, command, env);
+  const { major } = resolveOpencodeVersion(options, command, env);
   const rawModel = options.model ?? DEFAULT_OPENCODE_MODEL;
   if (major === 2) {
     const { model } = formatOpencodeModel(rawModel, options.reasoningEffort, 2);
@@ -725,7 +771,7 @@ function buildInteractiveOpencode(options: BuildOptions, env: Env): BuiltCommand
 
 export function buildInteractiveOpencodeRun(options: BuildOptions, env: Env = process.env): BuiltCommand {
   const command = agentBinary("opencode", env);
-  const major = resolveOpencodeMajor(options, command, env);
+  const { major } = resolveOpencodeVersion(options, command, env);
   if (major === 2) {
     const { model } = formatOpencodeModel(
       options.model ?? DEFAULT_OPENCODE_MODEL,

@@ -1,5 +1,13 @@
 # Changelog
 
+## TBD
+
+- Fixed OpenCode usage and `--print-command --json` identity reporting to derive `provider` and `model` from the configured `provider/model[#variant]` spec instead of hardcoding `openai`, preserving nested model IDs such as `openrouter/anthropic/...` (#37, #41).
+- Hardened OpenCode version detection to fail closed with an actionable `HEADLESS_OPENCODE_VERSION=1|2` error when an installed binary fails, times out (5s), or prints unparseable `--version` output, and exposed `opencodeVersion` in `--print-command --json` (#37, #41).
+- Updated ephemeral one-shot OpenCode runs to pass `--archived` (on OpenCode `>= 2.2.6`, keeping one-shot runs out of the session list) and `--title headless` (skipping the extra title-generation LLM call) while leaving named and resumed `--session` runs unchanged (#37, #41).
+- Hardened OpenCode v2 `--allow read-only` to set matching `tool.use` `policies` alongside default-deny `permissions` in `OPENCODE_CONFIG_CONTENT`, blocking per-agent permission overrides, subagents, saved approvals, and unlisted tools (#37, #41).
+- Thanks to @ohpauleez for testing v0.8.0 and reporting these OpenCode v2 edge cases (#37).
+
 ## 0.8.0 - 2026-12-15
 
 - Added Sakana Code (`sakana`) harness support: runs one-shot tasks via `sakana --model fugu-max [--effort <level>] [--yolo | --permission-mode read-only --deny-network] exec --json -` (prompt via stdin), parses its Codex-aligned JSONL output/errors/session IDs/usage under provider `sakana`, strips Sakana pragmas outside Markdown code fences, supports `SAKANA_CLI_BIN`/`SAKANA_BIN`/`SAKANA_MODEL`/`SAKANA_BASE_URL`/`SAKANA_REASONING_EFFORT`/`SAKANA_HOME`, tracks workspace transcripts under `<work-dir>/.sakana/sessions/<id>.jsonl` (excluding `.events.jsonl` sidecars) with tool-call and `terminal_failed` activity detection for `--tmux --wait`, forwards missing `SAKANA_*` env vars into pre-existing tmux servers via a private ephemeral loader, rejects one-shot `--session` until `sakana exec` supports resume, installs pinned `sakana` 0.2.1 in the Docker image, and adds `"sakana"` to the Python SDK `Agent` literal (#40).

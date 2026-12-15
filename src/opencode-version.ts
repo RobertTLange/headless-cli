@@ -6,38 +6,80 @@ import type { Env, ReasoningEffort } from "./types.js";
 
 export type OpencodeMajorVersion = 1 | 2;
 
+export interface OpencodeVersionInfo {
+  major: OpencodeMajorVersion;
+  supportsArchived: boolean;
+}
+
 export const OPENCODE_VERSION_ENV = "HEADLESS_OPENCODE_VERSION";
 
-const urlTokenPattern = /\bhttps?:\/\/\S+/gi;
-const semverPattern = /\bv?(\d+)\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\b/;
-const versionProbeTimeoutMs = 3_000;
-const versionCache = new Map<string, OpencodeMajorVersion>();
+const minArchivedVersion = [2, 2, 6] as const;
+export const MIN_OPENCODE_ARCHIVED_VERSION = minArchivedVersion.join(".");
 
-export function parseConfiguredOpencodeVersion(value: string | undefined): OpencodeMajorVersion | undefined {
+const urlTokenPattern = /\bhttps?:\/\/\S+/gi;
+const semverPattern = /\bv?(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?\b/;
+const versionProbeTimeoutMs = 5_000;
+const versionCache = new Map<string, OpencodeVersionInfo>();
+
+function versionAtLeast(
+  version: readonly [number, number, number],
+  minimum: readonly [number, number, number],
+): boolean {
+  for (let index = 0; index < 3; index++) {
+    const left = version[index] ?? 0;
+    const right = minimum[index] ?? 0;
+    if (left !== right) return left > right;
+  }
+  return true;
+}
+
+export function parseConfiguredOpencodeVersionInfo(value: string | undefined): OpencodeVersionInfo | undefined {
   if (value === undefined) return undefined;
   const normalized = value.trim().toLowerCase();
   if (!normalized) return undefined;
   if (normalized === "1" || normalized === "v1" || /^v?1(?:\.\d+)*$/.test(normalized)) {
-    return 1;
+    return { major: 1, supportsArchived: false };
   }
-  if (normalized === "2" || normalized === "v2" || /^v?2(?:\.\d+)*$/.test(normalized)) {
-    return 2;
+  if (normalized === "2" || normalized === "v2") {
+    return { major: 2, supportsArchived: true };
+  }
+  const v2Match = /^v?2\.(\d+)(?:\.(\d+))?(?:\.\d+)*$/.exec(normalized);
+  if (v2Match) {
+    const minor = Number.parseInt(v2Match[1] ?? "0", 10);
+    const patch = v2Match[2] !== undefined ? Number.parseInt(v2Match[2], 10) : 0;
+    return {
+      major: 2,
+      supportsArchived: versionAtLeast([2, minor, patch], minArchivedVersion),
+    };
   }
   throw new Error(`${OPENCODE_VERSION_ENV} must be 1 or 2`);
 }
 
-export function parseOpencodeMajorVersion(output: string): OpencodeMajorVersion | undefined {
-  let detected: OpencodeMajorVersion | undefined;
+export function parseConfiguredOpencodeVersion(value: string | undefined): OpencodeMajorVersion | undefined {
+  return parseConfiguredOpencodeVersionInfo(value)?.major;
+}
+
+export function parseOpencodeVersionInfo(output: string): OpencodeVersionInfo | undefined {
+  let detected: OpencodeVersionInfo | undefined;
   for (const line of output.split(/\r?\n/)) {
     const cleaned = line.replace(urlTokenPattern, " ").trim();
     if (!cleaned) continue;
     const match = semverPattern.exec(cleaned);
     if (!match) continue;
     const major = Number.parseInt(match[1] ?? "", 10);
-    if (!Number.isFinite(major)) continue;
-    detected = major >= 2 ? 2 : 1;
+    const minor = Number.parseInt(match[2] ?? "", 10);
+    const patch = Number.parseInt(match[3] ?? "", 10);
+    if (!Number.isFinite(major) || !Number.isFinite(minor) || !Number.isFinite(patch)) continue;
+    detected = {
+      major: major >= 2 ? 2 : 1,
+      supportsArchived: versionAtLeast([major, minor, patch], minArchivedVersion),
+    };
   }
   return detected;
+}
+
+export function parseOpencodeMajorVersion(output: string): OpencodeMajorVersion | undefined {
+  return parseOpencodeVersionInfo(output)?.major;
 }
 
 function isExecutableFile(path: string): boolean {
@@ -110,21 +152,32 @@ export function buildOpencodeVersionProbe(
   return { file: resolved, args: ["--version"] };
 }
 
-export function detectOpencodeMajorVersion(
+function probeFailureDetail(error: unknown, timeoutMs: number): string {
+  if (error && typeof error === "object") {
+    const err = error as { code?: unknown; status?: unknown; signal?: unknown; message?: unknown };
+    if (err.code === "ETIMEDOUT") return `timed out after ${timeoutMs}ms`;
+    if (typeof err.status === "number") return `exited with code ${err.status}`;
+    if (typeof err.signal === "string" && err.signal) return `terminated by signal ${err.signal}`;
+    if (typeof err.message === "string" && err.message) return err.message;
+  }
+  return String(error);
+}
+
+export function detectOpencodeVersionInfo(
   binary: string,
   env: Env = process.env,
-  options: { probeBinary?: boolean } = {},
-): OpencodeMajorVersion {
-  const configured = parseConfiguredOpencodeVersion(env[OPENCODE_VERSION_ENV]);
+  options: { probeBinary?: boolean; timeoutMs?: number } = {},
+): OpencodeVersionInfo {
+  const configured = parseConfiguredOpencodeVersionInfo(env[OPENCODE_VERSION_ENV]);
   if (configured !== undefined) {
     return configured;
   }
   if (options.probeBinary === false) {
-    return 1;
+    return { major: 1, supportsArchived: false };
   }
   const resolved = resolveOpencodeExecutable(binary, env);
   if (!resolved) {
-    return 1;
+    return { major: 1, supportsArchived: false };
   }
   let cacheKey: string | undefined;
   try {
@@ -138,23 +191,41 @@ export function detectOpencodeMajorVersion(
     // Proceed without cache if stat fails.
   }
 
+  const timeoutMs = options.timeoutMs ?? versionProbeTimeoutMs;
+  let output: string;
   try {
     const probe = buildOpencodeVersionProbe(resolved, env);
-    const output = execFileSync(probe.file, probe.args, {
+    output = execFileSync(probe.file, probe.args, {
       env: env as NodeJS.ProcessEnv,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
-      timeout: versionProbeTimeoutMs,
+      timeout: timeoutMs,
       windowsHide: true,
     });
-    const major = parseOpencodeMajorVersion(output) ?? 1;
-    if (cacheKey) {
-      versionCache.set(cacheKey, major);
-    }
-    return major;
-  } catch {
-    return 1;
+  } catch (error) {
+    const detail = probeFailureDetail(error, timeoutMs);
+    throw new Error(
+      `failed to detect OpenCode version from "${resolved}" (--version ${detail}); set ${OPENCODE_VERSION_ENV}=1 or 2 to override`,
+    );
   }
+  const info = parseOpencodeVersionInfo(output);
+  if (info === undefined) {
+    throw new Error(
+      `could not parse OpenCode version from "${resolved} --version"; set ${OPENCODE_VERSION_ENV}=1 or 2 to override`,
+    );
+  }
+  if (cacheKey) {
+    versionCache.set(cacheKey, info);
+  }
+  return info;
+}
+
+export function detectOpencodeMajorVersion(
+  binary: string,
+  env: Env = process.env,
+  options: { probeBinary?: boolean; timeoutMs?: number } = {},
+): OpencodeMajorVersion {
+  return detectOpencodeVersionInfo(binary, env, options).major;
 }
 
 export function formatOpencodeModel(

@@ -28,9 +28,12 @@ import {
 import {
   buildOpencodeVersionProbe,
   detectOpencodeMajorVersion,
+  detectOpencodeVersionInfo,
   formatOpencodeModel,
   parseConfiguredOpencodeVersion,
+  parseConfiguredOpencodeVersionInfo,
   parseOpencodeMajorVersion,
+  parseOpencodeVersionInfo,
   resolveOpencodeExecutable,
 } from "../src/opencode-version.ts";
 
@@ -61,6 +64,17 @@ test("OpenCode version parser handles v1, v2, noisy startup lines, and env overr
   assert.equal(parseConfiguredOpencodeVersion("v2"), 2);
   assert.equal(parseConfiguredOpencodeVersion("2.5.1"), 2);
   assert.throws(() => parseConfiguredOpencodeVersion("3"), /HEADLESS_OPENCODE_VERSION must be 1 or 2/);
+
+  assert.deepEqual(parseOpencodeVersionInfo("1.14.25\n"), { major: 1, supportsArchived: false });
+  assert.deepEqual(parseOpencodeVersionInfo("2.2.5\n"), { major: 2, supportsArchived: false });
+  assert.deepEqual(parseOpencodeVersionInfo("2.2.6\n"), { major: 2, supportsArchived: true });
+  assert.deepEqual(parseOpencodeVersionInfo("2.3.0\n"), { major: 2, supportsArchived: true });
+  assert.deepEqual(parseConfiguredOpencodeVersionInfo("2"), { major: 2, supportsArchived: true });
+  assert.deepEqual(parseConfiguredOpencodeVersionInfo("v2"), { major: 2, supportsArchived: true });
+  assert.deepEqual(parseConfiguredOpencodeVersionInfo("2.2"), { major: 2, supportsArchived: false });
+  assert.deepEqual(parseConfiguredOpencodeVersionInfo("2.2.5"), { major: 2, supportsArchived: false });
+  assert.deepEqual(parseConfiguredOpencodeVersionInfo("2.2.6"), { major: 2, supportsArchived: true });
+  assert.deepEqual(parseConfiguredOpencodeVersionInfo("2.5.1"), { major: 2, supportsArchived: true });
 });
 
 test("formatOpencodeModel keeps --variant in v1 and uses provider/model#variant in v2", () => {
@@ -95,6 +109,31 @@ test("detectOpencodeMajorVersion auto-detects v2 binary, respects override, and 
     assert.equal(
       detectOpencodeMajorVersion(v2Bin, { PATH: dir, HEADLESS_OPENCODE_VERSION: "2" }, { probeBinary: false }),
       2,
+    );
+    // Missing binary still defaults to v1 for dry-run / print-command usage.
+    assert.equal(detectOpencodeMajorVersion("definitely-missing-opencode", { PATH: dir }), 1);
+
+    // Installed binary whose --version probe fails, times out, or emits unparseable output fails closed.
+    const failingBin = join(dir, "opencode-fail");
+    writeExecutable(failingBin, "#!/bin/sh\nexit 1\n");
+    assert.throws(
+      () => detectOpencodeMajorVersion(failingBin, { PATH: dir }),
+      /failed to detect OpenCode version.*exited with code 1.*HEADLESS_OPENCODE_VERSION/,
+    );
+    assert.equal(detectOpencodeMajorVersion(failingBin, { PATH: dir, HEADLESS_OPENCODE_VERSION: "2" }), 2);
+
+    const slowBin = join(dir, "opencode-slow");
+    writeExecutable(slowBin, `#!${process.execPath}\nsetTimeout(() => console.log('2.5.1'), 2000);\n`);
+    assert.throws(
+      () => detectOpencodeMajorVersion(slowBin, { PATH: dir }, { timeoutMs: 50 }),
+      /failed to detect OpenCode version.*timed out after 50ms.*HEADLESS_OPENCODE_VERSION/,
+    );
+
+    const weirdBin = join(dir, "opencode-weird");
+    writeExecutable(weirdBin, "#!/bin/sh\necho 'opencode custom build'\n");
+    assert.throws(
+      () => detectOpencodeMajorVersion(weirdBin, { PATH: dir }),
+      /could not parse OpenCode version.*HEADLESS_OPENCODE_VERSION/,
     );
   } finally {
     rmSync(dir, { force: true, recursive: true });
@@ -167,19 +206,84 @@ test("OpenCode v2 command builders use #variant, --auto, --standalone read-only 
     "json",
     "--model",
     "openai/gpt-5.4",
+    "--archived",
+    "--title",
+    "headless",
     "inspect",
   ]);
-  const readOnlyConfig = JSON.parse(readOnly.env?.OPENCODE_CONFIG_CONTENT ?? "{}") as {
-    permissions?: Array<{ action: string; resource: string; effect: string }>;
-  };
-  assert.ok(Array.isArray(readOnlyConfig.permissions));
-  assert.deepEqual(readOnlyConfig.permissions?.[0], { action: "*", resource: "*", effect: "deny" });
-  assert.ok(readOnlyConfig.permissions?.some((rule) => rule.action === "read" && rule.resource === "*" && rule.effect === "allow"));
-  assert.ok(readOnlyConfig.permissions?.some((rule) => rule.action === "read" && rule.resource === "*.env" && rule.effect === "deny"));
-  assert.ok(readOnlyConfig.permissions?.some((rule) => rule.action === "read" && rule.resource === "*.env.*" && rule.effect === "deny"));
-  assert.ok(readOnlyConfig.permissions?.some((rule) => rule.action === "read" && rule.resource === "*.env.example" && rule.effect === "allow"));
-  assert.ok(readOnlyConfig.permissions?.some((rule) => rule.action === "grep" && rule.effect === "allow"));
-  assert.ok(readOnlyConfig.permissions?.some((rule) => rule.action === "glob" && rule.effect === "allow"));
+
+  // Resumed v2 runs omit --archived and --title.
+  const resumed = buildAgentCommand(
+    "opencode",
+    { prompt: "continue", model: "openai/gpt-5.4", sessionMode: "resume", sessionId: "ses_abc123" },
+    v2Env,
+  );
+  assert.deepEqual(resumed.args, [
+    "run",
+    "--standalone",
+    "--format",
+    "json",
+    "--model",
+    "openai/gpt-5.4",
+    "--auto",
+    "--session",
+    "ses_abc123",
+    "continue",
+  ]);
+  const expectedReadOnlyPermissions = [
+    { action: "*", resource: "*", effect: "deny" },
+    { action: "read", resource: "*", effect: "allow" },
+    { action: "read", resource: "*.env", effect: "deny" },
+    { action: "read", resource: "*.env.*", effect: "deny" },
+    { action: "read", resource: "*.env.example", effect: "allow" },
+    { action: "grep", resource: "*", effect: "allow" },
+    { action: "glob", resource: "*", effect: "allow" },
+    { action: "webfetch", resource: "*", effect: "allow" },
+    { action: "websearch", resource: "*", effect: "allow" },
+    { action: "codesearch", resource: "*", effect: "allow" },
+  ];
+  const expectedReadOnlyPolicies = [
+    { action: "tool.use", resource: "*", effect: "deny" },
+    { action: "tool.use", resource: "read:*", effect: "allow" },
+    { action: "tool.use", resource: "read:*.env", effect: "deny" },
+    { action: "tool.use", resource: "read:*.env.*", effect: "deny" },
+    { action: "tool.use", resource: "read:*.env.example", effect: "allow" },
+    { action: "tool.use", resource: "grep:*", effect: "allow" },
+    { action: "tool.use", resource: "glob:*", effect: "allow" },
+    { action: "tool.use", resource: "webfetch:*", effect: "allow" },
+    { action: "tool.use", resource: "websearch:*", effect: "allow" },
+    { action: "tool.use", resource: "codesearch:*", effect: "allow" },
+  ];
+  // Assert exact rule ordering (last-match-wins protects .env denials against broader read allow).
+  assert.deepEqual(JSON.parse(readOnly.env?.OPENCODE_CONFIG_CONTENT ?? "{}"), {
+    permissions: expectedReadOnlyPermissions,
+    policies: expectedReadOnlyPolicies,
+  });
+
+  // Interactive v2 read-only combines model, permissions, and tool.use policies in OPENCODE_CONFIG_CONTENT.
+  const interactiveReadOnly = buildInteractiveAgentCommand(
+    "opencode",
+    { prompt: "inspect", model: "openai/gpt-5.4", allow: "read-only" },
+    v2Env,
+  );
+  assert.deepEqual(interactiveReadOnly.args, ["--standalone"]);
+  assert.deepEqual(JSON.parse(interactiveReadOnly.env?.OPENCODE_CONFIG_CONTENT ?? "{}"), {
+    model: "openai/gpt-5.4",
+    permissions: expectedReadOnlyPermissions,
+    policies: expectedReadOnlyPolicies,
+  });
+
+  // Interactive wait run in v2 also enforces ordered read-only permissions and policies.
+  const interactiveWaitReadOnly = buildInteractiveOpencodeRun(
+    { prompt: "inspect", model: "openai/gpt-5.4", allow: "read-only", sessionMode: "new", sessionId: "ses_ro123" },
+    v2Env,
+  );
+  assert.deepEqual(interactiveWaitReadOnly.args, ["--standalone", "--session", "ses_ro123", "--prompt", "inspect"]);
+  assert.deepEqual(JSON.parse(interactiveWaitReadOnly.env?.OPENCODE_CONFIG_CONTENT ?? "{}"), {
+    model: "openai/gpt-5.4",
+    permissions: expectedReadOnlyPermissions,
+    policies: expectedReadOnlyPolicies,
+  });
 
   // Interactive root command in v2 does not accept --model; it passes model via OPENCODE_CONFIG_CONTENT with --standalone.
   const interactive = buildInteractiveAgentCommand(
@@ -221,7 +325,39 @@ test("CLI auto-detects installed OpenCode v2 binary for headless, tmux, and Dock
     );
     assert.equal(
       headlessOut.join(""),
-      "opencode run --standalone --format json --model 'openai/gpt-5.4#high' --auto hi\n",
+      "opencode run --standalone --format json --model 'openai/gpt-5.4#high' --auto --archived --title headless hi\n",
+    );
+
+    // OpenCode v2.2.0-v2.2.5 uses v2 syntax (--standalone, --auto, #variant) without --archived (added in v2.2.6).
+    const earlyV2BinDir = join(dir, "early-v2-bin");
+    mkdirSync(earlyV2BinDir);
+    writeExecutable(join(earlyV2BinDir, "opencode"), "#!/bin/sh\necho '2.2.5'\n");
+    const earlyV2Env = { HOME: dir, PATH: `${earlyV2BinDir}:${process.env.PATH ?? ""}` };
+    assert.deepEqual(detectOpencodeVersionInfo("opencode", earlyV2Env), { major: 2, supportsArchived: false });
+    const earlyV2Out: string[] = [];
+    assert.equal(
+      await runCli(
+        ["opencode", "--model", "openai/gpt-5.4", "--reasoning-effort", "high", "--prompt", "hi", "--print-command"],
+        { env: earlyV2Env, stdout: (t) => earlyV2Out.push(t) },
+      ),
+      0,
+    );
+    assert.equal(
+      earlyV2Out.join(""),
+      "opencode run --standalone --format json --model 'openai/gpt-5.4#high' --auto --title headless hi\n",
+    );
+
+    const envPinnedEarlyOut: string[] = [];
+    assert.equal(
+      await runCli(["opencode", "--prompt", "hi", "--print-command"], {
+        env: { ...env, HEADLESS_OPENCODE_VERSION: "2.2.5" },
+        stdout: (t) => envPinnedEarlyOut.push(t),
+      }),
+      0,
+    );
+    assert.equal(
+      envPinnedEarlyOut.join(""),
+      "opencode run --standalone --format json --model openai/gpt-5.4 --auto --title headless hi\n",
     );
 
     // Tmux mode in v2 supports reasoning effort without printing an unsupported warning.
@@ -259,6 +395,51 @@ test("CLI auto-detects installed OpenCode v2 binary for headless, tmux, and Dock
       2,
     );
     assert.match(badErr.join(""), /HEADLESS_OPENCODE_VERSION must be 1 or 2/);
+
+    // --print-command --json includes opencodeVersion (2 locally, 1 for Docker fallback, omitted for other agents).
+    const jsonV2Out: string[] = [];
+    assert.equal(
+      await runCli(["opencode", "--prompt", "hi", "--print-command", "--json"], {
+        env,
+        stdout: (t) => jsonV2Out.push(t),
+      }),
+      0,
+    );
+    assert.equal(JSON.parse(jsonV2Out.join("")).opencodeVersion, 2);
+
+    const jsonDockerOut: string[] = [];
+    assert.equal(
+      await runCli(["opencode", "--docker", "--prompt", "hi", "--print-command", "--json"], {
+        env,
+        stdout: (t) => jsonDockerOut.push(t),
+      }),
+      0,
+    );
+    assert.equal(JSON.parse(jsonDockerOut.join("")).opencodeVersion, 1);
+
+    const jsonCodexOut: string[] = [];
+    assert.equal(
+      await runCli(["codex", "--prompt", "hi", "--print-command", "--json"], {
+        env,
+        stdout: (t) => jsonCodexOut.push(t),
+      }),
+      0,
+    );
+    assert.equal("opencodeVersion" in JSON.parse(jsonCodexOut.join("")), false);
+
+    // Broken installed opencode binary fails closed instead of silently falling back to v1.
+    const brokenBinDir = join(dir, "broken-bin");
+    mkdirSync(brokenBinDir);
+    writeExecutable(join(brokenBinDir, "opencode"), "#!/bin/sh\necho 'unparseable'\n");
+    const brokenErr: string[] = [];
+    assert.equal(
+      await runCli(["opencode", "--allow", "read-only", "--prompt", "hi", "--print-command"], {
+        env: { HOME: dir, PATH: `${brokenBinDir}:${process.env.PATH ?? ""}` },
+        stderr: (t) => brokenErr.push(t),
+      }),
+      2,
+    );
+    assert.match(brokenErr.join(""), /could not parse OpenCode version.*HEADLESS_OPENCODE_VERSION/);
   } finally {
     rmSync(dir, { force: true, recursive: true });
   }

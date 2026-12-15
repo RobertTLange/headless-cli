@@ -22,7 +22,7 @@ printf "Review this diff" | headless pi --model claude-opus
 | `codex` | `codex exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check ...` |
 | `cursor` | `agent -p --trust --force --output-format stream-json --model gpt-5.5-medium ...` |
 | `gemini` | `gemini --model gemini-3.1-pro-preview --skip-trust -p ... --output-format stream-json --approval-mode yolo` |
-| `opencode` | v1: `opencode run --format json --model openai/gpt-5.4 [--variant <effort>] --dangerously-skip-permissions ...`; v2: `opencode run --standalone --format json --model openai/gpt-5.4[#<effort>] --auto ...` |
+| `opencode` | v1: `opencode run --format json --model openai/gpt-5.4 [--variant <effort>] --dangerously-skip-permissions --title headless ...`; v2: `opencode run --standalone --format json --model openai/gpt-5.4[#<effort>] --auto [--archived] --title headless ...` (`--archived` on `>= 2.2.6`) |
 | `pi` | `pi --no-session --mode json --provider openai-codex --model gpt-5.5 --tools read,bash,edit,write ...` |
 | `sakana` | `sakana --model fugu-max --yolo exec --json -` (prompt via stdin) |
 
@@ -58,7 +58,7 @@ Environment equivalents are also supported: `HEADLESS_ACP_AGENT`, `HEADLESS_ACP_
 
 ## Permissions and Reasoning
 
-By default, Headless uses each agent's native auto-approve/bypass mode. Pass `--allow read-only` to use each agent's read-only or planning mode where available. Pass `--allow yolo` to request full tool access explicitly.
+By default, Headless uses each agent's native auto-approve/bypass mode. Pass `--allow read-only` to use each agent's read-only or planning mode where available. On OpenCode v2, `--allow read-only` sets both default-deny `permissions` and matching `tool.use` `policies` in `OPENCODE_CONFIG_CONTENT` so per-agent permission overrides, subagents, saved approvals, and extra tools cannot bypass read-only; note that OpenCode v2 evaluates `OPENCODE_CONFIG_CONTENT` `policies` at the lowest policy precedence (below user, project, `OPENCODE_CONFIG`, well-known, and Console `policies`), so pair this with OS containment (`--exec-wrapper` / `bwrap` / `--docker`) or host-level policy configuration for adversarial repositories. Pass `--allow yolo` to request full tool access explicitly.
 
 Pass `--allow none` when the agent should only answer the prompt, for example to rewrite or classify text that comes from somewhere you do not control. It is limited to local ephemeral one-shot Claude and Codex runs and fails for every other agent, for `--tmux`, `--docker`, `--modal`, `--session`, `--show-config`, `send`, `--role`/`--run` and `run` commands, for Codex `--profile`, and as a role default in the config file. Besides switching the tools off, it skips whatever could add them back and disables session persistence: Claude (requires Claude Code `>= 2.1.299`) runs with `--tools ""`, `--no-session-persistence`, no MCP servers, no skills or slash commands, no Chrome integration, no auto-memory (`CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` and `autoMemoryEnabled: false`) and no user, project or local settings (so no hooks, plugins or `CLAUDE.md`); its prompt always goes in on stdin, so it cannot be read as a Claude option, and `@path` file mentions in the prompt are not expanded (`CLAUDE_CODE_DISABLE_FILE_MENTIONS=1`). Run with an empty `--work-dir` if local directory/git metadata in Claude's default system prompt must not be visible. Codex runs with `--no-daemon`, `--ephemeral`, in the read-only sandbox without web search, ignores `config.toml`, rules and project `AGENTS.md` files, and disables its shell, plugin, remote-plugin, app, browser, computer-use, memory, image-generation, image-viewing, multi-agent, goal, sleep, skill-search and code-mode-host features. Claude is left with no tools at all. Codex has no switch for two built-ins: `apply_patch` (refused by the read-only sandbox) and its script sandbox (no filesystem, process or network access). Codex also still loads the global `$CODEX_HOME/AGENTS.md` and host/repo skill roots (`~/.agents/skills`, `$CODEX_HOME/skills`, `<cwd>/.agents/skills`, `.codex/skills`); point `CODEX_HOME` and `--work-dir` at clean directories if those instructions must not apply.
 
@@ -89,7 +89,7 @@ headless pi --prompt "Summarize this repo" --json
 headless codex --prompt "Summarize this repo" --json --usage
 ```
 
-When combined with `--print-command`, `--json` prints a single structured object for wrappers that need the selected agent identity without parsing shell text.
+When combined with `--print-command`, `--json` prints a single structured object for wrappers that need the selected agent identity without parsing shell text (including `opencodeVersion` for `opencode`).
 
 ```bash
 headless --prompt "identity" --print-command --json
@@ -379,7 +379,7 @@ See [orchestration.md](orchestration.md) for `--role`, `--run`, `--node`, `--tea
 - `CURSOR_API_KEY`: passed to Cursor as `--api-key`.
 - `GEMINI_CLI_BIN`, `GEMINI_BIN`: Gemini CLI binary override. Defaults to `gemini`.
 - `OPENCODE_CLI_BIN`, `OPENCODE_BIN`: OpenCode CLI binary override. Defaults to `opencode`.
-- `HEADLESS_OPENCODE_VERSION`: force OpenCode CLI compatibility mode (`1` or `2`). By default Headless auto-detects from `opencode --version` for local runs and defaults to `1` for Docker/Modal unless set.
+- `HEADLESS_OPENCODE_VERSION`: force OpenCode CLI compatibility mode (`1`, `2`, or a specific semver such as `2.2.5`). By default Headless auto-detects from `opencode --version` for local runs (failing closed if an installed binary fails, times out, or emits unparseable version output) and defaults to `1` for Docker, Modal, or `--exec-wrapper` setups where `opencode` is absent from the host `PATH` unless set. One-shot runs pass `--archived` only on OpenCode `>= 2.2.6` (or bare `HEADLESS_OPENCODE_VERSION=2`).
 - `OPENCODE_DATA_HOME`, `XDG_DATA_HOME`, `OPENCODE_DB`: override where Headless reads `opencode.db` (supports both v1 `session`/`message`/`part` and v2 `session_v2`/`session_message`/`session_part` tables).
 - `PI_CODING_AGENT_BIN`: Pi CLI binary override. Defaults to `pi`.
 - `PI_CODING_AGENT_PROVIDER`: Pi provider override used when the Pi model value does not include `provider/model`.

@@ -34,6 +34,11 @@ export interface BuildOptions {
   sessionDir?: string; // pi `--session-dir`
   // Resolved OpenCode major CLI version (1 or 2); auto-detected when omitted.
   opencodeVersion?: 1 | 2;
+  // Resolved OpenCode CLI version capabilities (minor/patch-aware); auto-detected when omitted.
+  opencodeVersionInfo?: {
+    major: 1 | 2;
+    supportsArchived: boolean;
+  };
 }
 
 // How `--tmux --wait` identifies the native transcript for a given harness
