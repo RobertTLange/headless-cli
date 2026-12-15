@@ -130,12 +130,14 @@ function requestedProviderModel(context: UsageContext = {}): { provider?: string
   if (!context.model) {
     return { provider: context.provider, model: context.model };
   }
-  const slashIndex = context.model.indexOf("/");
-  if (slashIndex > 0) {
-    return {
-      provider: context.provider ?? context.model.slice(0, slashIndex),
-      model: stripModelVariant(context.model.slice(slashIndex + 1)),
-    };
+  if (!context.provider) {
+    const slashIndex = context.model.indexOf("/");
+    if (slashIndex > 0) {
+      return {
+        provider: context.model.slice(0, slashIndex),
+        model: stripModelVariant(context.model.slice(slashIndex + 1)),
+      };
+    }
   }
   return { provider: context.provider, model: stripModelVariant(context.model) };
 }

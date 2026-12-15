@@ -212,6 +212,20 @@ export function cursorModel(options: Pick<BuildOptions, "model" | "reasoningEffo
   return cursorReasoningVariant(model, effort) ?? model;
 }
 
+export function opencodeModelSpec(modelSpec: string | undefined): { provider?: string; model: string } {
+  const rawModel = modelSpec ?? DEFAULT_OPENCODE_MODEL;
+  const hashIndex = rawModel.indexOf("#");
+  const withoutVariant = hashIndex > 0 ? rawModel.slice(0, hashIndex) : rawModel;
+  const slashIndex = withoutVariant.indexOf("/");
+  if (slashIndex > 0 && slashIndex < withoutVariant.length - 1) {
+    return {
+      provider: withoutVariant.slice(0, slashIndex),
+      model: withoutVariant.slice(slashIndex + 1),
+    };
+  }
+  return { model: withoutVariant };
+}
+
 export function piModelSpec(modelSpec: string | undefined, env: Env): { provider?: string; model: string } {
   const rawModel = modelSpec ?? env.PI_CODING_AGENT_MODEL ?? DEFAULT_PI_MODEL;
   const slashIndex = rawModel.indexOf("/");

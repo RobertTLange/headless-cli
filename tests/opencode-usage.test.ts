@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+import { opencodeModelSpec } from "../src/agents.ts";
+import { runCli } from "../src/cli.ts";
 import { extractUsageSummary, priceUsageSummary } from "../src/output.ts";
 import { OpencodeUsageAccumulator } from "../src/opencode-usage.ts";
 
@@ -121,4 +126,88 @@ test("OpenCode retains compact usage and deduplication with oversized identity f
   const summary = extractUsageSummary("opencode", trace);
   assert.equal(summary.cost?.total, 2);
   assert.equal(summary.inputTokens, 200);
+});
+
+test("opencodeModelSpec parses provider, nested model path, #variant, and bare models", () => {
+  assert.deepEqual(opencodeModelSpec(undefined), { provider: "openai", model: "gpt-5.4" });
+  assert.deepEqual(opencodeModelSpec("anthropic/claude-opus-4-6"), {
+    provider: "anthropic",
+    model: "claude-opus-4-6",
+  });
+  assert.deepEqual(opencodeModelSpec("openrouter/anthropic/claude-opus-4-6#high"), {
+    provider: "openrouter",
+    model: "anthropic/claude-opus-4-6",
+  });
+  assert.deepEqual(opencodeModelSpec("local-model#medium"), { model: "local-model" });
+});
+
+test("CLI --usage and --print-command --json derive OpenCode provider from --model", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "headless-opencode-provider-"));
+  try {
+    const binDir = join(dir, "bin");
+    mkdirSync(binDir);
+    const binary = join(binDir, "opencode");
+    writeFileSync(
+      binary,
+      [
+        "#!/usr/bin/env node",
+        "if (process.argv.includes('--version')) { console.log('2.5.1'); process.exit(0); }",
+        "console.log(JSON.stringify({ type: 'text', part: { type: 'text', text: 'ok' } }));",
+        "console.log(JSON.stringify({ type: 'step_finish', part: { id: 's1', tokens: { input: 50, output: 10, reasoning: 0, cache: { read: 0, write: 0 } }, cost: 0.05 } }));",
+        "",
+      ].join("\n"),
+    );
+    chmodSync(binary, 0o755);
+    const env = { ...process.env, HOME: dir, PATH: `${binDir}:${process.env.PATH ?? ""}` };
+
+    const usageOut: string[] = [];
+    assert.equal(
+      await runCli(["opencode", "--model", "anthropic/claude-opus-4-6#high", "--prompt", "hi", "--usage"], {
+        env,
+        stdout: (text) => usageOut.push(text),
+      }),
+      0,
+    );
+    const usage = JSON.parse(usageOut.join("").trim().split("\n")[1]).usage;
+    assert.equal(usage.provider, "anthropic");
+    assert.equal(usage.model, "claude-opus-4-6");
+
+    const nestedOut: string[] = [];
+    assert.equal(
+      await runCli(["opencode", "--model", "openrouter/anthropic/claude-opus-4-6", "--prompt", "hi", "--usage"], {
+        env,
+        stdout: (text) => nestedOut.push(text),
+      }),
+      0,
+    );
+    const nestedUsage = JSON.parse(nestedOut.join("").trim().split("\n")[1]).usage;
+    assert.equal(nestedUsage.provider, "openrouter");
+    assert.equal(nestedUsage.model, "anthropic/claude-opus-4-6");
+
+    const bareOut: string[] = [];
+    assert.equal(
+      await runCli(["opencode", "--model", "local-model", "--prompt", "hi", "--usage"], {
+        env,
+        stdout: (text) => bareOut.push(text),
+      }),
+      0,
+    );
+    const bareUsage = JSON.parse(bareOut.join("").trim().split("\n")[1]).usage;
+    assert.equal(bareUsage.provider, null);
+    assert.equal(bareUsage.model, "local-model");
+
+    const printOut: string[] = [];
+    assert.equal(
+      await runCli(["opencode", "--model", "deepseek/deepseek-v4-pro#high", "--prompt", "hi", "--print-command", "--json"], {
+        env,
+        stdout: (text) => printOut.push(text),
+      }),
+      0,
+    );
+    const payload = JSON.parse(printOut.join(""));
+    assert.equal(payload.provider, "deepseek");
+    assert.equal(payload.model, "deepseek-v4-pro");
+  } finally {
+    rmSync(dir, { force: true, recursive: true });
+  }
 });

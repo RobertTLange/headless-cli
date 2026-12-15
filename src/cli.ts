@@ -34,6 +34,7 @@ import {
   DEFAULT_SAKANA_MODEL,
   claudeModel,
   cursorModel,
+  opencodeModelSpec,
   piModelSpec,
   getAgentConfig,
   getAgentHarness,
@@ -1199,7 +1200,7 @@ function usageContext(
     return piModelSpec(defaults.model, env);
   }
   if (agent === "opencode") {
-    return { provider: "openai", model: defaults.model ?? DEFAULT_OPENCODE_MODEL };
+    return opencodeModelSpec(defaults.model);
   }
   if (agent === "cursor") {
     return { model: cursorModel(defaults) };
