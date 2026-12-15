@@ -39,6 +39,7 @@ const dockerSessionAgentHomeVariables = {
   gemini: ["GEMINI_HOME"],
   opencode: ["OPENCODE_DATA_HOME", "OPENCODE_DB", "XDG_DATA_HOME"],
   pi: ["PI_CODING_AGENT_HOME"],
+  sakana: ["SAKANA_HOME"],
 } satisfies Record<AgentName, readonly string[]>;
 
 export interface DockerAgentCommandOptions {

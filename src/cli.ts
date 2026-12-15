@@ -30,6 +30,7 @@ import {
   DEFAULT_GEMINI_MODEL,
   DEFAULT_OPENCODE_MODEL,
   DEFAULT_PI_MODEL,
+  DEFAULT_SAKANA_MODEL,
   claudeModel,
   cursorModel,
   piModelSpec,
@@ -1135,7 +1136,7 @@ function validateWorkDir(workDir: string | undefined): string | undefined {
   return workDir;
 }
 
-const autoAgentPreference: AgentName[] = ["codex", "claude", "pi", "opencode", "gemini", "antigravity", "cursor"];
+const autoAgentPreference: AgentName[] = ["codex", "claude", "pi", "opencode", "gemini", "antigravity", "cursor", "sakana"];
 
 function selectDefaultAgent(env: Env, preferredAgent: AgentName | undefined): AgentName {
   if (preferredAgent && commandExists(commandForAgent(preferredAgent, env), env)) {
@@ -1198,6 +1199,9 @@ function usageContext(
   }
   if (agent === "cursor") {
     return { model: cursorModel(defaults) };
+  }
+  if (agent === "sakana") {
+    return { provider: "sakana", model: defaults.model ?? env.SAKANA_MODEL ?? DEFAULT_SAKANA_MODEL };
   }
   return { model: defaults.model };
 }
@@ -1422,6 +1426,9 @@ function spinnerModelLabel(agent: AgentName, defaults: InvocationDefaults, env: 
   }
   if (agent === "pi") {
     return defaults.model ?? env.PI_CODING_AGENT_MODEL ?? DEFAULT_PI_MODEL;
+  }
+  if (agent === "sakana") {
+    return defaults.model ?? env.SAKANA_MODEL ?? DEFAULT_SAKANA_MODEL;
   }
   return defaults.model ?? "default";
 }
@@ -1853,7 +1860,7 @@ async function executeCommand(
         }
         if (entryBytes > maxRelevantTraceBytes) return;
         const entry = `${trimmed}\n`;
-        if (agent === "codex" && codexIdentityPattern.test(trimmed) && entryBytes <= maxPinnedIdentityBytes) {
+        if ((agent === "codex" || agent === "sakana") && codexIdentityPattern.test(trimmed) && entryBytes <= maxPinnedIdentityBytes) {
           pinnedIdentityTrace = entry;
         }
         relevantTrace.push(entry);
@@ -2207,9 +2214,9 @@ function tmuxPromptInput(
   env: Env,
   pastePrompt: boolean,
 ): TmuxPostLaunchCommand[] {
-  if (!pastePrompt || (agent !== "opencode" && agent !== "antigravity")) return [];
+  if (!pastePrompt || (agent !== "opencode" && agent !== "antigravity" && agent !== "sakana")) return [];
 
-  const envPrefix = agent === "opencode" ? "OPENCODE" : "ANTIGRAVITY";
+  const envPrefix = agent === "opencode" ? "OPENCODE" : agent === "antigravity" ? "ANTIGRAVITY" : "SAKANA";
   const wakeDelayMs = parseDelayMs(
     env[`HEADLESS_TMUX_${envPrefix}_WAKE_DELAY_MS`] ?? env[`HEADLESS_TMUX_${envPrefix}_ENTER_DELAY_MS`],
     4000,
@@ -2847,6 +2854,10 @@ function claimedNativeIdFromPath(agent: AgentName, path: string): string | undef
     if (!name) return undefined;
     const match = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(name);
     return match?.[1] ?? name;
+  }
+  if (agent === "sakana") {
+    const name = path.split("/").at(-1)?.replace(/\.jsonl$/, "");
+    return name && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) && !name.endsWith(".events") ? name : undefined;
   }
   return undefined;
 }
@@ -4233,6 +4244,12 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
     ) {
       throw new CliError("Docker run nodes do not support durable sessions; use oneshot coordination without --session");
     }
+    if (parsed.agent === "sakana" && !parsed.tmux && parsed.sessionAlias !== undefined) {
+      throw new CliError("--session is not supported for one-shot sakana runs; use --tmux --session instead");
+    }
+    if (parsed.agent === "sakana" && parsed.runId && parsed.role && coordination === "session") {
+      throw new CliError("sakana run nodes do not support session coordination; use --coordination oneshot or --coordination tmux");
+    }
     const nodeId = nodeIdForRole(parsed.role, parsed.nodeId);
     if (parsed.runId !== undefined && parsed.role === undefined) {
       throw new CliError("--run requires --role");
@@ -4322,6 +4339,9 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
     validateAllowNone(parsed, allow, profile);
     const outputSchema = resolveOutputSchema(parsed);
     const team = parsed.teamSpecs.length > 0 ? expandTeamSpecs(parsed.agent, parsed.teamSpecs) : [];
+    if (parsed.runId && parsed.role && coordination === "session" && team.some((teamNode) => teamNode.agent === "sakana")) {
+      throw new CliError("sakana run nodes do not support session coordination; use --coordination oneshot or --coordination tmux");
+    }
     if (!parsed.printCommand && parsed.runId && parsed.role && nodeId) {
       for (const teamNode of team) {
         const teamDefaults = resolveInvocationDefaults(teamNode.agent, teamNode.role, {}, env, config);
