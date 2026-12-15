@@ -128,6 +128,7 @@ test("CLI executes agent through --exec-wrapper preserving argv, stdin-file, wor
       fakeOpencode,
       [
         "#!/bin/sh",
+        'if [ "$1" = "--version" ]; then echo "1.14.25"; exit 0; fi',
         'printf \'{"type":"text","part":{"text":"wrapped-ok"}}\n\'',
         "",
       ].join("\n"),
@@ -345,6 +346,7 @@ test("run message honors HEADLESS_EXEC_WRAPPER when executing a stored node", as
       fakeOpencode,
       [
         "#!/bin/sh",
+        'if [ "$1" = "--version" ]; then echo "1.14.25"; exit 0; fi',
         'printf \'{"type":"text","part":{"text":"node-done"}}\n\'',
         "",
       ].join("\n"),

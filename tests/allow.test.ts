@@ -487,6 +487,7 @@ test("CLI execution passes command environment overrides", async () => {
       join(binDir, "opencode"),
       [
         "#!/bin/sh",
+        'if [ "$1" = "--version" ]; then echo "1.14.25"; exit 0; fi',
         "printf '%s' \"$OPENCODE_CONFIG_CONTENT\" > \"$HEADLESS_CAPTURE\"",
         "printf '%s\\n' '{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}'",
         "",

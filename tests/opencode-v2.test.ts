@@ -96,6 +96,31 @@ test("detectOpencodeMajorVersion auto-detects v2 binary, respects override, and 
       detectOpencodeMajorVersion(v2Bin, { PATH: dir, HEADLESS_OPENCODE_VERSION: "2" }, { probeBinary: false }),
       2,
     );
+    // Missing binary still defaults to v1 for dry-run / print-command usage.
+    assert.equal(detectOpencodeMajorVersion("definitely-missing-opencode", { PATH: dir }), 1);
+
+    // Installed binary whose --version probe fails, times out, or emits unparseable output fails closed.
+    const failingBin = join(dir, "opencode-fail");
+    writeExecutable(failingBin, "#!/bin/sh\nexit 1\n");
+    assert.throws(
+      () => detectOpencodeMajorVersion(failingBin, { PATH: dir }),
+      /failed to detect OpenCode version.*exited with code 1.*HEADLESS_OPENCODE_VERSION/,
+    );
+    assert.equal(detectOpencodeMajorVersion(failingBin, { PATH: dir, HEADLESS_OPENCODE_VERSION: "2" }), 2);
+
+    const slowBin = join(dir, "opencode-slow");
+    writeExecutable(slowBin, `#!${process.execPath}\nsetTimeout(() => console.log('2.5.1'), 2000);\n`);
+    assert.throws(
+      () => detectOpencodeMajorVersion(slowBin, { PATH: dir }, { timeoutMs: 50 }),
+      /failed to detect OpenCode version.*timed out after 50ms.*HEADLESS_OPENCODE_VERSION/,
+    );
+
+    const weirdBin = join(dir, "opencode-weird");
+    writeExecutable(weirdBin, "#!/bin/sh\necho 'opencode custom build'\n");
+    assert.throws(
+      () => detectOpencodeMajorVersion(weirdBin, { PATH: dir }),
+      /could not parse OpenCode version.*HEADLESS_OPENCODE_VERSION/,
+    );
   } finally {
     rmSync(dir, { force: true, recursive: true });
   }
@@ -259,6 +284,51 @@ test("CLI auto-detects installed OpenCode v2 binary for headless, tmux, and Dock
       2,
     );
     assert.match(badErr.join(""), /HEADLESS_OPENCODE_VERSION must be 1 or 2/);
+
+    // --print-command --json includes opencodeVersion (2 locally, 1 for Docker fallback, omitted for other agents).
+    const jsonV2Out: string[] = [];
+    assert.equal(
+      await runCli(["opencode", "--prompt", "hi", "--print-command", "--json"], {
+        env,
+        stdout: (t) => jsonV2Out.push(t),
+      }),
+      0,
+    );
+    assert.equal(JSON.parse(jsonV2Out.join("")).opencodeVersion, 2);
+
+    const jsonDockerOut: string[] = [];
+    assert.equal(
+      await runCli(["opencode", "--docker", "--prompt", "hi", "--print-command", "--json"], {
+        env,
+        stdout: (t) => jsonDockerOut.push(t),
+      }),
+      0,
+    );
+    assert.equal(JSON.parse(jsonDockerOut.join("")).opencodeVersion, 1);
+
+    const jsonCodexOut: string[] = [];
+    assert.equal(
+      await runCli(["codex", "--prompt", "hi", "--print-command", "--json"], {
+        env,
+        stdout: (t) => jsonCodexOut.push(t),
+      }),
+      0,
+    );
+    assert.equal("opencodeVersion" in JSON.parse(jsonCodexOut.join("")), false);
+
+    // Broken installed opencode binary fails closed instead of silently falling back to v1.
+    const brokenBinDir = join(dir, "broken-bin");
+    mkdirSync(brokenBinDir);
+    writeExecutable(join(brokenBinDir, "opencode"), "#!/bin/sh\necho 'unparseable'\n");
+    const brokenErr: string[] = [];
+    assert.equal(
+      await runCli(["opencode", "--allow", "read-only", "--prompt", "hi", "--print-command"], {
+        env: { HOME: dir, PATH: `${brokenBinDir}:${process.env.PATH ?? ""}` },
+        stderr: (t) => brokenErr.push(t),
+      }),
+      2,
+    );
+    assert.match(brokenErr.join(""), /could not parse OpenCode version.*HEADLESS_OPENCODE_VERSION/);
   } finally {
     rmSync(dir, { force: true, recursive: true });
   }

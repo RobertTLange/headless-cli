@@ -10,7 +10,7 @@ export const OPENCODE_VERSION_ENV = "HEADLESS_OPENCODE_VERSION";
 
 const urlTokenPattern = /\bhttps?:\/\/\S+/gi;
 const semverPattern = /\bv?(\d+)\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\b/;
-const versionProbeTimeoutMs = 3_000;
+const versionProbeTimeoutMs = 5_000;
 const versionCache = new Map<string, OpencodeMajorVersion>();
 
 export function parseConfiguredOpencodeVersion(value: string | undefined): OpencodeMajorVersion | undefined {
@@ -110,10 +110,21 @@ export function buildOpencodeVersionProbe(
   return { file: resolved, args: ["--version"] };
 }
 
+function probeFailureDetail(error: unknown, timeoutMs: number): string {
+  if (error && typeof error === "object") {
+    const err = error as { code?: unknown; status?: unknown; signal?: unknown; message?: unknown };
+    if (err.code === "ETIMEDOUT") return `timed out after ${timeoutMs}ms`;
+    if (typeof err.status === "number") return `exited with code ${err.status}`;
+    if (typeof err.signal === "string" && err.signal) return `terminated by signal ${err.signal}`;
+    if (typeof err.message === "string" && err.message) return err.message;
+  }
+  return String(error);
+}
+
 export function detectOpencodeMajorVersion(
   binary: string,
   env: Env = process.env,
-  options: { probeBinary?: boolean } = {},
+  options: { probeBinary?: boolean; timeoutMs?: number } = {},
 ): OpencodeMajorVersion {
   const configured = parseConfiguredOpencodeVersion(env[OPENCODE_VERSION_ENV]);
   if (configured !== undefined) {
@@ -138,23 +149,33 @@ export function detectOpencodeMajorVersion(
     // Proceed without cache if stat fails.
   }
 
+  const timeoutMs = options.timeoutMs ?? versionProbeTimeoutMs;
+  let output: string;
   try {
     const probe = buildOpencodeVersionProbe(resolved, env);
-    const output = execFileSync(probe.file, probe.args, {
+    output = execFileSync(probe.file, probe.args, {
       env: env as NodeJS.ProcessEnv,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
-      timeout: versionProbeTimeoutMs,
+      timeout: timeoutMs,
       windowsHide: true,
     });
-    const major = parseOpencodeMajorVersion(output) ?? 1;
-    if (cacheKey) {
-      versionCache.set(cacheKey, major);
-    }
-    return major;
-  } catch {
-    return 1;
+  } catch (error) {
+    const detail = probeFailureDetail(error, timeoutMs);
+    throw new Error(
+      `failed to detect OpenCode version from "${resolved}" (--version ${detail}); set ${OPENCODE_VERSION_ENV}=1 or 2 to override`,
+    );
   }
+  const major = parseOpencodeMajorVersion(output);
+  if (major === undefined) {
+    throw new Error(
+      `could not parse OpenCode version from "${resolved} --version"; set ${OPENCODE_VERSION_ENV}=1 or 2 to override`,
+    );
+  }
+  if (cacheKey) {
+    versionCache.set(cacheKey, major);
+  }
+  return major;
 }
 
 export function formatOpencodeModel(

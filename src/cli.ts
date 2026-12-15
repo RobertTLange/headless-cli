@@ -1468,6 +1468,7 @@ function renderPrintCommandJson(
   env: Env,
   command: BuiltCommand,
   profile?: string,
+  opencodeVersion?: OpencodeMajorVersion,
 ): string {
   const usage = usageContext(agent, defaults, env, profile);
   return `${JSON.stringify({
@@ -1476,6 +1477,7 @@ function renderPrintCommandJson(
     model: usage.model,
     reasoningEffort: defaults.reasoningEffort,
     profile,
+    ...(agent === "opencode" && opencodeVersion !== undefined ? { opencodeVersion } : {}),
     command: quoteCommand(command),
   })}\n`;
 }
@@ -4914,7 +4916,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
             workDir: cwd ?? process.cwd(),
           })
         : command;
-      stdout(parsed.json ? renderPrintCommandJson(parsed.agent, configuredDefaults, env, printableCommand, effectiveProfile) : `${quoteCommand(printableCommand)}\n`);
+      stdout(parsed.json ? renderPrintCommandJson(parsed.agent, configuredDefaults, env, printableCommand, effectiveProfile, opencodeVersion) : `${quoteCommand(printableCommand)}\n`);
       return 0;
     }
 

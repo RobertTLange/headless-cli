@@ -14,6 +14,7 @@ test("CLI --json --usage retains distinct OpenCode steps across long streamed ou
       binary,
       [
         "#!/usr/bin/env node",
+        "if (process.argv.includes('--version')) { process.stdout.write('1.14.25\\n'); process.exit(0); }",
         "function step(id, input, cost) {",
         "  return { type: 'step_finish', sessionID: 'session-1', part: {",
         "    id, sessionID: 'session-1', messageID: 'message-1', type: 'step-finish',",
