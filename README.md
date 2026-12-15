@@ -5,7 +5,7 @@
 <h1 align="center">Headless CLI</h1>
 
 <p align="center">
-  One CLI entrypoint for running Antigravity, Claude, Codex, Cursor, Gemini, Pi, OpenCode, and ACP-compatible agents in headless mode.
+  One CLI entrypoint for running Antigravity, Claude, Codex, Cursor, Gemini, OpenCode, Pi, Sakana Code, and ACP-compatible agents in headless mode.
 </p>
 
 <p align="center">
@@ -121,7 +121,7 @@ headless attach --all
 headless --check
 ```
 
-When no agent is specified, Headless selects the first installed agent in this order: `codex`, `claude`, `pi`, `opencode`, `gemini`, `antigravity`, `cursor`. ACP-compatible agents are explicit-only: use `headless acp --acp-agent ...` or `headless acp --acp-command ...`.
+When no agent is specified, Headless selects the first installed agent in this order: `codex`, `claude`, `pi`, `opencode`, `gemini`, `antigravity`, `cursor`, `sakana`. ACP-compatible agents are explicit-only: use `headless acp --acp-agent ...` or `headless acp --acp-command ...`.
 
 ## Billing and subscription fallback
 
@@ -264,6 +264,7 @@ Roles include `orchestrator`, `explorer`, `worker`, and `reviewer`. Team specs a
 | [Gemini CLI](https://geminicli.com/docs/cli/cli-reference/) | `npm install -g @google/gemini-cli` | `gemini`, or set `GEMINI_CLI_BIN` / `GEMINI_BIN` |
 | [OpenCode](https://opencode.ai/docs/cli/) | `curl -fsSL https://opencode.ai/install \| bash`, `npm install -g @opencode/cli` (v2), or `npm install -g opencode-ai` (v1) | `opencode` (v1 & v2 auto-detected), or set `OPENCODE_CLI_BIN` / `OPENCODE_BIN` |
 | [Pi](https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/docs/rpc.md) | `npm install -g @mariozechner/pi-coding-agent` | `pi`, or set `PI_CODING_AGENT_BIN` |
+| [Sakana Code](https://github.com/SakanaAI/SakanaCode) | `curl -fsSL https://dl.code.sakana.ai/cli/install.sh \| sh` | `sakana`, or set `SAKANA_CLI_BIN` / `SAKANA_BIN` |
 | [ACP](https://agentclientprotocol.com/) | Use `--acp-agent <id>` to resolve from the ACP registry, or `--acp-command <cmd>` for a custom ACP server | `headless acp-client ...` adapter |
 
 Install the agent CLIs you want Headless to drive.

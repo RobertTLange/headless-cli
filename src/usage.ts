@@ -144,6 +144,7 @@ function defaultProvider(agent: AgentName): string | undefined {
   if (agent === "codex") return "openai";
   if (agent === "claude") return "anthropic";
   if (agent === "gemini") return "google";
+  if (agent === "sakana") return "sakana";
   return undefined;
 }
 
@@ -398,6 +399,19 @@ function extractClaudeUsage(records: JsonRecord[], context: UsageContext): Usage
 }
 
 function extractCodexUsage(records: JsonRecord[], context: UsageContext): UsageSummary | undefined {
+  return extractCodexStyleUsage("codex", records, context, context.useDefaultProvider !== false);
+}
+
+function extractSakanaUsage(records: JsonRecord[], context: UsageContext): UsageSummary | undefined {
+  return extractCodexStyleUsage("sakana", records, context, false);
+}
+
+function extractCodexStyleUsage(
+  agent: "codex" | "sakana",
+  records: JsonRecord[],
+  context: UsageContext,
+  allowProviderSearch: boolean,
+): UsageSummary | undefined {
   const record = latestRecordWith(records, (item) =>
     hasNumericField(asRecord(item.usage), [
       "input_tokens",
@@ -409,13 +423,14 @@ function extractCodexUsage(records: JsonRecord[], context: UsageContext): UsageS
   if (!record) return undefined;
   const usage = asRecord(record.usage);
   const requested = requestedProviderModel(context);
+  const provider = requested.provider ?? (context.useDefaultProvider === false ? undefined : defaultProvider(agent));
   const cacheReadTokens = asNumber(usage.cached_input_tokens);
   const inputTokens = nonOverlappingInputTokens(asNumber(usage.input_tokens), cacheReadTokens);
   const outputTokens = asNumber(usage.output_tokens);
   const model = extractModel(records, context);
   return summarizeUsage({
-    agent: "codex",
-    provider: requested.provider,
+    agent,
+    provider,
     model,
     inputTokens,
     cacheReadTokens,
@@ -424,8 +439,8 @@ function extractCodexUsage(records: JsonRecord[], context: UsageContext): UsageS
     useDefaultProvider: context.useDefaultProvider,
     modelBreakdowns: [
       {
-        allowProviderSearch: context.useDefaultProvider !== false,
-        provider: requested.provider,
+        allowProviderSearch,
+        provider,
         model,
         inputTokens,
         cacheReadTokens,
@@ -621,7 +636,9 @@ export function extractUsageSummary(
               ? extractGeminiUsage(records, context)
               : agent === "opencode"
                 ? extractOpencodeUsage(records, context)
-                : extractPiUsage(records, context);
+                : agent === "sakana"
+                  ? extractSakanaUsage(records, context)
+                  : extractPiUsage(records, context);
 
   return (
     summary ??

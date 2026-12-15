@@ -61,7 +61,7 @@ headless codex \
 
 Use `--coordination session|tmux|oneshot` to choose how a run node receives later messages.
 
-- `session`: resume native Headless sessions.
+- `session`: resume native Headless sessions (not supported for `sakana` run nodes or `--team sakana/...`, which require `--coordination oneshot` or `--coordination tmux`).
 - `tmux`: send through the existing tmux buffer flow.
 - `oneshot`: launch a fresh stateless invocation.
 

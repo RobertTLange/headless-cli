@@ -102,6 +102,7 @@ const apiEnvNamesByAgent: Record<AgentName, string[]> = {
   gemini: ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"],
   opencode: commonProviderApiEnvNames,
   pi: ["PI_CODING_AGENT_API_KEY", ...commonProviderApiEnvNames],
+  sakana: ["SAKANA_API_KEY"],
 };
 
 const oauthEnvNamesByAgent: Record<AgentName, string[]> = {
@@ -113,6 +114,7 @@ const oauthEnvNamesByAgent: Record<AgentName, string[]> = {
   gemini: [],
   opencode: [],
   pi: [],
+  sakana: [],
 };
 
 const oauthPathsByAgent: Record<AgentName, string[]> = {
@@ -124,6 +126,7 @@ const oauthPathsByAgent: Record<AgentName, string[]> = {
   gemini: [".gemini/google_accounts.json"],
   opencode: [".config/opencode"],
   pi: [".pi/agent/auth.json"],
+  sakana: [],
 };
 
 function antigravityOauthExists(env: Env): boolean {
@@ -134,6 +137,14 @@ function antigravityOauthExists(env: Env): boolean {
   return homePathExists(env, ".gemini/antigravity-cli/antigravity-oauth-token");
 }
 
+function sakanaCredentialsExist(env: Env): boolean {
+  const configuredDir = env.SAKANA_HOME?.trim();
+  if (configuredDir) {
+    return pathExists(join(configuredDir, "credentials.json"));
+  }
+  return homePathExists(env, ".sakana/credentials.json");
+}
+
 function detectAuth(agent: AgentName, env: Env, defaults: AgentDefaults): AuthLabel {
   const hasApi = hasApiAuth(agent, env, defaults);
   const hasOauth =
@@ -141,7 +152,9 @@ function detectAuth(agent: AgentName, env: Env, defaults: AgentDefaults): AuthLa
       ? claudeOauthExists(env)
       : agent === "antigravity"
         ? antigravityOauthExists(env)
-        : oauthEnvNamesByAgent[agent].some((name) => Boolean(env[name]))) ||
+        : agent === "sakana"
+          ? sakanaCredentialsExist(env)
+          : oauthEnvNamesByAgent[agent].some((name) => Boolean(env[name]))) ||
     oauthPathsByAgent[agent].some((relPath) => homePathExists(env, relPath));
 
   if (hasApi && hasOauth) return "api+oauth";

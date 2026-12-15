@@ -1,6 +1,8 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 
+import { readSafeTranscriptSlice } from "./native-transcripts.js";
 import { queryOpencodeActivityRecords } from "./opencode-db.js";
+import { stripSakanaPragmas } from "./output.js";
 import type { NativeTranscript } from "./runs.js";
 import type { AgentName } from "./types.js";
 
@@ -8,7 +10,14 @@ export type NativeActivityStatus = "running" | "waiting_input" | "idle";
 
 export interface NativeTranscriptActivity {
   status: NativeActivityStatus;
-  reason: "pending_tool_use_fresh" | "explicit_wait_marker_fresh" | "terminal_done" | "recent_activity_fresh" | "stale_timeout" | "no_active_signal";
+  reason:
+    | "pending_tool_use_fresh"
+    | "explicit_wait_marker_fresh"
+    | "terminal_done"
+    | "terminal_failed"
+    | "recent_activity_fresh"
+    | "stale_timeout"
+    | "no_active_signal";
   message?: string;
   updatedAtMs: number;
 }
@@ -62,14 +71,13 @@ export function deriveNativeTranscriptActivity(
     terminalDonePrecedence: options.terminalDonePrecedence ?? false,
     waitingTtlMs: options.waitingTtlMs ?? defaultWaitingTtlMs,
   });
-  return { ...decision, updatedAtMs };
+  const { message: rawMessage, ...rest } = decision;
+  const message = rawMessage?.trim() || undefined;
+  return { ...rest, ...(message !== undefined ? { message } : {}), updatedAtMs };
 }
 
 function readTranscriptSlice(transcript: NativeTranscript): string {
-  const bytes = readFileSync(transcript.path);
-  const start = transcript.startOffset ?? 0;
-  const end = transcript.endOffset ?? bytes.length;
-  return bytes.subarray(start, end).toString("utf8");
+  return readSafeTranscriptSlice(transcript);
 }
 
 function readOpenCodeActivityEvents(transcript: NativeTranscript): NativeActivityEvent[] {
@@ -89,12 +97,31 @@ function parseActivityEvents(agent: AgentName, text: string): NativeActivityEven
     const trimmed = line.trim();
     if (!trimmed) continue;
     try {
-      events.push(toActivityEvent(agent, asJsonRecord(JSON.parse(trimmed) as unknown)));
+      const record = asJsonRecord(JSON.parse(trimmed) as unknown);
+      events.push(...toActivityEvents(agent, record));
     } catch {
       // Native logs may include non-JSON warnings. They do not carry activity state.
     }
   }
   return events;
+}
+
+function toActivityEvents(agent: AgentName, raw: Record<string, unknown>): NativeActivityEvent[] {
+  const base = toActivityEvent(agent, raw);
+  if (agent !== "sakana") return [base];
+  const toolCalls = asArray(raw.tool_calls)
+    .map((item) => asJsonRecord(item))
+    .filter((item) => Boolean(asString(item.id)));
+  if (toolCalls.length === 0) return [base];
+  const toolEvents: NativeActivityEvent[] = toolCalls.map((call) => ({
+    kind: "tool_use",
+    rawType: "tool call",
+    raw: call,
+    text: [],
+    toolUseId: asString(call.id),
+    timestampMs: base.timestampMs,
+  }));
+  return base.text.length > 0 ? [base, ...toolEvents] : toolEvents;
 }
 
 function toActivityEvent(agent: AgentName, raw: Record<string, unknown>): NativeActivityEvent {
@@ -107,13 +134,29 @@ function toActivityEvent(agent: AgentName, raw: Record<string, unknown>): Native
   const kind = eventKindFromRecord(rawType, role, record);
   const toolUseId =
     kind === "tool_use" || kind === "tool_result"
-      ? asString(record.call_id) || asString(record.id) || asString(record.tool_use_id) || asString(part.id)
+      ? asString(record.call_id) ||
+        asString(record.tool_call_id) ||
+        asString(record.id) ||
+        asString(record.tool_use_id) ||
+        asString(part.id)
       : undefined;
+  let text = collectText(record).concat(collectText(message), collectText(part));
+  if (agent === "sakana") {
+    text = text.map((entry) => stripSakanaPragmas(entry)).filter(Boolean);
+    if (isSakanaTurnFailedType(rawType)) {
+      const failureMessage =
+        asString(asJsonRecord(record.error).message).trim() ||
+        asString(record.error).trim() ||
+        asString(record.message).trim() ||
+        asString(record.error_code).trim();
+      if (failureMessage) text.push(failureMessage);
+    }
+  }
   return {
     kind,
     rawType,
     raw,
-    text: collectText(record).concat(collectText(message), collectText(part)),
+    text,
     toolUseId,
     timestampMs: timestampMsFromRecord(raw),
   };
@@ -126,6 +169,11 @@ function deriveActivityDecision(
   nowMsValue: number,
   ttl: { runningTtlMs: number; terminalDonePrecedence: boolean; waitingTtlMs: number },
 ): NativeActivityDecision {
+  const terminalFailed = findLatestTerminalFailedEvent(agent, events);
+  if (terminalFailed) {
+    return { status: "idle", reason: "terminal_failed", message: latestMessage(terminalFailed) ?? "turn failed" };
+  }
+
   const unmatchedToolUses = countUnmatchedToolUses(events);
   if (unmatchedToolUses > 0) {
     return applyFreshness({ status: "running", reason: "pending_tool_use_fresh" }, updatedAtMs, nowMsValue, ttl.runningTtlMs);
@@ -196,6 +244,22 @@ function findPendingWaitSignalEvent(events: NativeActivityEvent[]): NativeActivi
   return undefined;
 }
 
+function isSakanaTurnFailedType(rawType: string): boolean {
+  return rawType === "turn failed" || rawType === "turn.failed";
+}
+
+function findLatestTerminalFailedEvent(agent: AgentName, events: NativeActivityEvent[]): NativeActivityEvent | undefined {
+  if (agent !== "sakana") return undefined;
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (!event) continue;
+    if (isPassiveActivityEvent(event)) continue;
+    const rawType = normalizeMarkerText(event.raw.type || event.rawType);
+    return isSakanaTurnFailedType(rawType) ? event : undefined;
+  }
+  return undefined;
+}
+
 function findLatestTerminalDoneEvent(agent: AgentName, events: NativeActivityEvent[]): NativeActivityEvent | undefined {
   for (let index = events.length - 1; index >= 0; index -= 1) {
     const event = events[index];
@@ -231,6 +295,9 @@ function isTerminalDoneEvent(agent: AgentName, event: NativeActivityEvent): bool
   if (partType === "step finish" && partReason === "stop") return true;
   if (hasFinalAnswerMarker(raw) || hasFinalAnswerMarker(part)) return true;
   if ((agent === "gemini" || agent === "cursor") && event.kind === "assistant" && event.text.length > 0) return true;
+  if (agent === "sakana" && event.kind === "assistant" && event.text.length > 0 && asArray(raw.tool_calls).length === 0) {
+    return true;
+  }
   return false;
 }
 
@@ -280,7 +347,8 @@ function isPassiveActivityEvent(event: NativeActivityEvent): boolean {
   const payloadType = normalizeMarkerText(payload.type);
   const partType = normalizeMarkerText(part.type);
 
-  if (rawType === "token count" || payloadType === "token count") return true;
+  if (rawType === "token count" || payloadType === "token count" || rawType === "token usage") return true;
+  if (rawType === "middleware" || rawType === "compaction" || rawType === "queue" || rawType === "accepted") return true;
   if (rawType === "last prompt" || rawType === "last-prompt" || rawType === "ai title" || rawType === "permission mode") return true;
   if (rawType === "attachment" || rawType === "file history snapshot" || rawType === "queue operation") return true;
   if (rawType === "model change" || rawType === "thinking level change") return true;
@@ -288,6 +356,7 @@ function isPassiveActivityEvent(event: NativeActivityEvent): boolean {
   if (partType === "snapshot" || partType === "patch" || partType === "file") return true;
   if (Object.prototype.hasOwnProperty.call(raw, "$set")) return true;
   if (event.kind === "system" && event.text.length === 0) return true;
+  if (isSakanaTurnFailedType(rawType)) return false;
   if (event.kind === "meta" && !payloadType && !partType && event.text.length === 0) return true;
   return false;
 }
@@ -312,7 +381,7 @@ function hasFinalAnswerMarker(record: Record<string, unknown>): boolean {
 
 function eventKindFromRecord(rawType: string, role: string, record: Record<string, unknown>): NativeActivityEvent["kind"] {
   if (rawType === "function call" || rawType === "tool call" || rawType === "tool use") return "tool_use";
-  if (rawType === "function call output" || rawType === "tool result") return "tool_result";
+  if (rawType === "function call output" || rawType === "tool result" || role === "tool") return "tool_result";
   if (rawType === "tool") {
     const state = normalizeMarkerText(asJsonRecord(record.state).status || record.status);
     return state === "completed" || state === "error" ? "tool_result" : "tool_use";
@@ -369,6 +438,7 @@ function latestAssistantMessage(events: NativeActivityEvent[]): string | undefin
 
 function timestampMsFromRecord(record: Record<string, unknown>): number | null {
   const candidates = [
+    record.ts,
     record.timestamp,
     record.time,
     record.updatedAt,

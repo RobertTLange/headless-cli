@@ -11,6 +11,7 @@ Agent = Literal[
     "gemini",
     "opencode",
     "pi",
+    "sakana",
     "acp",
 ]
 AllowMode = Literal["none", "read-only", "yolo"]

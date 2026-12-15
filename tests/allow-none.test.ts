@@ -146,7 +146,7 @@ test("tool-free mode never grants web search, permission bypass or a sandbox byp
 });
 
 test("tool-free mode fails closed where it cannot be enforced", () => {
-  for (const agent of ["acp", "antigravity", "cursor", "gemini", "opencode", "pi"] as const) {
+  for (const agent of ["acp", "antigravity", "cursor", "gemini", "opencode", "pi", "sakana"] as const) {
     assert.throws(
       () => buildAgentCommand(agent, { prompt: "hello", allow: "none" }, {}),
       /--allow none is supported only by claude and codex/,

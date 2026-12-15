@@ -84,6 +84,7 @@ test("SDK capabilities report the supported protocol and command families", asyn
     "gemini",
     "opencode",
     "pi",
+    "sakana",
   ]);
 });
 

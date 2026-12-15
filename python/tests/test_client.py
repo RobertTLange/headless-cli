@@ -125,6 +125,38 @@ def test_run_and_cron_forward_tool_free_and_output_schema(
     ]
 
 
+def test_run_supports_sakana_agent(
+    fake_headless: tuple[Path, Path],
+) -> None:
+    binary, record = fake_headless
+    client = Headless(binary=binary, env={"FAKE_HEADLESS_RECORD": str(record)})
+
+    result = client.run(
+        "sakana",
+        prompt="summarize repo",
+        model="fugu-max",
+        reasoning_effort="xhigh",
+        allow="read-only",
+        usage=True,
+    )
+
+    command = read_record(record)
+    assert command["stdin"] == "summarize repo"
+    assert command["argv"] == [
+        "sakana",
+        "--model",
+        "fugu-max",
+        "--reasoning-effort",
+        "xhigh",
+        "--allow",
+        "read-only",
+        "--usage",
+        "--sdk-format",
+        "json",
+    ]
+    assert result.final_message == "final answer"
+
+
 def test_run_and_cron_forward_exec_wrapper(
     fake_headless: tuple[Path, Path],
 ) -> None:
