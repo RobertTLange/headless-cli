@@ -218,6 +218,7 @@ test("OpenCode v2 command builders use #variant, --auto, --standalone read-only 
   ]);
   const readOnlyConfig = JSON.parse(readOnly.env?.OPENCODE_CONFIG_CONTENT ?? "{}") as {
     permissions?: Array<{ action: string; resource: string; effect: string }>;
+    policies?: Array<{ action: string; resource: string; effect: string }>;
   };
   assert.ok(Array.isArray(readOnlyConfig.permissions));
   assert.deepEqual(readOnlyConfig.permissions?.[0], { action: "*", resource: "*", effect: "deny" });
@@ -227,6 +228,29 @@ test("OpenCode v2 command builders use #variant, --auto, --standalone read-only 
   assert.ok(readOnlyConfig.permissions?.some((rule) => rule.action === "read" && rule.resource === "*.env.example" && rule.effect === "allow"));
   assert.ok(readOnlyConfig.permissions?.some((rule) => rule.action === "grep" && rule.effect === "allow"));
   assert.ok(readOnlyConfig.permissions?.some((rule) => rule.action === "glob" && rule.effect === "allow"));
+  assert.ok(Array.isArray(readOnlyConfig.policies));
+  assert.deepEqual(readOnlyConfig.policies?.[0], { action: "tool.use", resource: "*", effect: "deny" });
+  assert.ok(readOnlyConfig.policies?.some((rule) => rule.action === "tool.use" && rule.resource === "read:*" && rule.effect === "allow"));
+  assert.ok(readOnlyConfig.policies?.some((rule) => rule.action === "tool.use" && rule.resource === "read:*.env" && rule.effect === "deny"));
+  assert.ok(readOnlyConfig.policies?.some((rule) => rule.action === "tool.use" && rule.resource === "read:*.env.*" && rule.effect === "deny"));
+  assert.ok(readOnlyConfig.policies?.some((rule) => rule.action === "tool.use" && rule.resource === "read:*.env.example" && rule.effect === "allow"));
+  assert.ok(readOnlyConfig.policies?.some((rule) => rule.action === "tool.use" && rule.resource === "grep:*" && rule.effect === "allow"));
+  assert.ok(readOnlyConfig.policies?.some((rule) => rule.action === "tool.use" && rule.resource === "glob:*" && rule.effect === "allow"));
+
+  // Interactive v2 read-only combines model, permissions, and tool.use policies in OPENCODE_CONFIG_CONTENT.
+  const interactiveReadOnly = buildInteractiveAgentCommand(
+    "opencode",
+    { prompt: "inspect", model: "openai/gpt-5.4", allow: "read-only" },
+    v2Env,
+  );
+  const interactiveReadOnlyConfig = JSON.parse(interactiveReadOnly.env?.OPENCODE_CONFIG_CONTENT ?? "{}") as {
+    model?: string;
+    permissions?: Array<{ action: string; resource: string; effect: string }>;
+    policies?: Array<{ action: string; resource: string; effect: string }>;
+  };
+  assert.equal(interactiveReadOnlyConfig.model, "openai/gpt-5.4");
+  assert.deepEqual(interactiveReadOnlyConfig.permissions?.[0], { action: "*", resource: "*", effect: "deny" });
+  assert.deepEqual(interactiveReadOnlyConfig.policies?.[0], { action: "tool.use", resource: "*", effect: "deny" });
 
   // Interactive root command in v2 does not accept --model; it passes model via OPENCODE_CONFIG_CONTENT with --standalone.
   const interactive = buildInteractiveAgentCommand(

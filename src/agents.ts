@@ -110,8 +110,25 @@ const opencodeV2ReadOnlyPermissions = [
   { action: "websearch", resource: "*", effect: "allow" },
   { action: "codesearch", resource: "*", effect: "allow" },
 ];
+// Mirror read-only permissions with `tool.use` policies so per-agent permissions, subagents, saved approvals,
+// and extra tools cannot bypass read-only. Note: OpenCode v2 evaluates `policies` in reverse config-load order,
+// so OPENCODE_CONFIG_CONTENT policies still sit below project `policies` (use OS containment or system/global
+// policy config for adversarial repositories).
+const opencodeV2ReadOnlyPolicies = [
+  { action: "tool.use", resource: "*", effect: "deny" },
+  { action: "tool.use", resource: "read:*", effect: "allow" },
+  { action: "tool.use", resource: "read:*.env", effect: "deny" },
+  { action: "tool.use", resource: "read:*.env.*", effect: "deny" },
+  { action: "tool.use", resource: "read:*.env.example", effect: "allow" },
+  { action: "tool.use", resource: "grep:*", effect: "allow" },
+  { action: "tool.use", resource: "glob:*", effect: "allow" },
+  { action: "tool.use", resource: "webfetch:*", effect: "allow" },
+  { action: "tool.use", resource: "websearch:*", effect: "allow" },
+  { action: "tool.use", resource: "codesearch:*", effect: "allow" },
+];
 const opencodeV2ReadOnlyConfig = JSON.stringify({
   permissions: opencodeV2ReadOnlyPermissions,
+  policies: opencodeV2ReadOnlyPolicies,
 });
 
 function withModel(args: string[], model: string | undefined): string[] {
@@ -256,7 +273,10 @@ function opencodeEnv(
   if (major === 2) {
     const config: Record<string, unknown> = {};
     if (model) config.model = model;
-    if (allow === "read-only") config.permissions = opencodeV2ReadOnlyPermissions;
+    if (allow === "read-only") {
+      config.permissions = opencodeV2ReadOnlyPermissions;
+      config.policies = opencodeV2ReadOnlyPolicies;
+    }
     if (Object.keys(config).length === 0) return undefined;
     return {
       OPENCODE_CONFIG_CONTENT:
