@@ -670,10 +670,10 @@ function findPricingModel(
       if (direct) return { provider, model: direct };
     }
   }
-  for (const [providerId, providerData] of Object.entries(pricingData)) {
-    for (const [modelId, modelData] of Object.entries(providerData.models ?? {})) {
-      for (const candidate of candidateModels) {
-        const normalizedCandidate = candidate.toLowerCase();
+  for (const candidate of candidateModels) {
+    const normalizedCandidate = candidate.toLowerCase();
+    for (const [providerId, providerData] of Object.entries(pricingData)) {
+      for (const [modelId, modelData] of Object.entries(providerData.models ?? {})) {
         if (
           modelId.toLowerCase() === normalizedCandidate ||
           modelData.id?.toLowerCase() === normalizedCandidate ||
@@ -694,9 +694,7 @@ function pricingModelCandidates(model: string): string[] {
     candidates.push(withoutParams);
   }
   const variantSource = withoutParams ?? model;
-  const cursorVariant = variantSource.match(
-    /^(.+?)-(extra-high|xhigh|medium|high|low|minimal|none|max|ultra)(-fast)?$/i,
-  );
+  const cursorVariant = variantSource.match(/^(.+?)-(extra-high|xhigh|medium|high|low)(-fast)?$/i);
   if (cursorVariant?.[1]) {
     candidates.push(cursorVariant[1]);
   }
