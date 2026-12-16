@@ -294,6 +294,44 @@ test("builds reasoning effort flags for supported agents", () => {
     "-",
   ]);
 
+  for (const effort of ["none", "minimal", "max", "ultra"] as const) {
+    assert.deepEqual(buildAgentCommand("codex", { prompt: "hello", reasoningEffort: effort }, {}).args, [
+      "--dangerously-bypass-approvals-and-sandbox",
+      "exec",
+      "--model",
+      "gpt-5.5",
+      "-c",
+      `model_reasoning_effort="${effort}"`,
+      "--json",
+      "--skip-git-repo-check",
+      "-",
+    ]);
+
+    for (const [agent, flag] of [
+      ["antigravity", "--effort"],
+      ["claude", "--effort"],
+      ["opencode", "--variant"],
+      ["sakana", "--effort"],
+    ] as const) {
+      const args = buildAgentCommand(agent, { prompt: "hello", reasoningEffort: effort }, {}).args;
+      const flagIndex = args.indexOf(flag);
+      assert.notEqual(flagIndex, -1, `${agent} should receive ${flag}`);
+      assert.equal(args[flagIndex + 1], effort, `${agent} should receive ${effort} effort`);
+    }
+
+    const piArgs = buildAgentCommand("pi", { prompt: "hello", reasoningEffort: effort }, {}).args;
+    const thinkingIndex = piArgs.indexOf("--thinking");
+    assert.notEqual(thinkingIndex, -1, "pi should receive --thinking");
+    assert.equal(piArgs[thinkingIndex + 1], effort === "none" ? "off" : effort);
+  }
+
+  for (const effort of ["none", "minimal", "max", "ultra"] as const) {
+    const v2Args = buildAgentCommand("opencode", { prompt: "hello", reasoningEffort: effort, opencodeVersion: 2 }, {}).args;
+    const modelIndex = v2Args.indexOf("--model");
+    assert.notEqual(modelIndex, -1, "opencode v2 should receive --model");
+    assert.equal(v2Args[modelIndex + 1], `openai/gpt-5.4#${effort}`);
+  }
+
   assert.deepEqual(buildAgentCommand("claude", { prompt: "hello", reasoningEffort: "xhigh" }, {}).args, [
     "--model",
     "claude-opus-4-6",
@@ -352,6 +390,118 @@ test("maps Cursor reasoning effort to model variants and leaves Gemini unchanged
     command: "agent",
     args: ["-p", "--trust", "--force", "--output-format", "stream-json", "--model", "gpt-5.5-extra-high", "hello"],
   });
+
+  for (const effort of ["none", "minimal", "max", "ultra"] as const) {
+    assert.deepEqual(buildAgentCommand("cursor", { prompt: "hello", model: "gpt-5.6", reasoningEffort: effort }, {}), {
+      command: "agent",
+      args: [
+        "-p",
+        "--trust",
+        "--force",
+        "--output-format",
+        "stream-json",
+        "--model",
+        `gpt-5.6[effort=${effort}]`,
+        "hello",
+      ],
+    });
+  }
+
+  assert.deepEqual(
+    buildAgentCommand("cursor", { prompt: "hello", model: "claude-opus-4-6", reasoningEffort: "max" }, {}),
+    {
+      command: "agent",
+      args: [
+        "-p",
+        "--trust",
+        "--force",
+        "--output-format",
+        "stream-json",
+        "--model",
+        "claude-opus-4-6[effort=max]",
+        "hello",
+      ],
+    },
+  );
+
+  assert.deepEqual(
+    buildAgentCommand("cursor", { prompt: "hello", model: "gpt-5.1-codex-max", reasoningEffort: "max" }, {}),
+    {
+      command: "agent",
+      args: [
+        "-p",
+        "--trust",
+        "--force",
+        "--output-format",
+        "stream-json",
+        "--model",
+        "gpt-5.1-codex-max[effort=max]",
+        "hello",
+      ],
+    },
+  );
+
+  assert.deepEqual(
+    buildAgentCommand("cursor", { prompt: "hello", model: "qwen3-max", reasoningEffort: "max" }, {}),
+    {
+      command: "agent",
+      args: ["-p", "--trust", "--force", "--output-format", "stream-json", "--model", "qwen3-max[effort=max]", "hello"],
+    },
+  );
+
+  assert.deepEqual(
+    buildAgentCommand("cursor", { prompt: "hello", model: "gpt-5.5-extra-high", reasoningEffort: "max" }, {}),
+    {
+      command: "agent",
+      args: ["-p", "--trust", "--force", "--output-format", "stream-json", "--model", "gpt-5.5-extra-high", "hello"],
+    },
+  );
+
+  assert.deepEqual(
+    buildAgentCommand("cursor", { prompt: "hello", model: "gpt-5.5-high-fast", reasoningEffort: "max" }, {}),
+    {
+      command: "agent",
+      args: ["-p", "--trust", "--force", "--output-format", "stream-json", "--model", "gpt-5.5-high-fast", "hello"],
+    },
+  );
+
+  assert.deepEqual(
+    buildAgentCommand(
+      "cursor",
+      { prompt: "hello", model: "gpt-5.6[context=1m,effort=max]", reasoningEffort: "medium" },
+      {},
+    ),
+    {
+      command: "agent",
+      args: [
+        "-p",
+        "--trust",
+        "--force",
+        "--output-format",
+        "stream-json",
+        "--model",
+        "gpt-5.6[context=1m,effort=max]",
+        "hello",
+      ],
+    },
+  );
+
+  assert.deepEqual(
+    buildAgentCommand("cursor", { prompt: "hello", model: "gpt-5.6[context=1m]", reasoningEffort: "high" }, {}),
+    {
+      command: "agent",
+      args: [
+        "-p",
+        "--trust",
+        "--force",
+        "--output-format",
+        "stream-json",
+        "--model",
+        "gpt-5.6[context=1m,effort=high]",
+        "hello",
+      ],
+    },
+  );
 
   assert.deepEqual(buildAgentCommand("cursor", { prompt: "hello", model: "gpt-5.5", reasoningEffort: "xhigh" }, {}), {
     command: "agent",
@@ -920,6 +1070,27 @@ test("builds reasoning effort flags for supported interactive commands", () => {
     ],
   });
 
+  assert.deepEqual(buildInteractiveAgentCommand("codex", { prompt: "hello", reasoningEffort: "ultra" }, {}).args, [
+    "--dangerously-bypass-approvals-and-sandbox",
+    "--model",
+    "gpt-5.5",
+    "-c",
+    'model_reasoning_effort="ultra"',
+    "hello",
+  ]);
+
+  assert.deepEqual(buildInteractiveAgentCommand("pi", { prompt: "hello", reasoningEffort: "none" }, {}).args, [
+    "--provider",
+    "openai-codex",
+    "--model",
+    "gpt-5.5",
+    "--thinking",
+    "off",
+    "--tools",
+    "read,bash,edit,write",
+    "hello",
+  ]);
+
   assert.deepEqual(buildInteractiveAgentCommand("claude", { prompt: "hello", reasoningEffort: "xhigh" }, {}), {
     command: "claude",
     args: ["--model", "claude-opus-4-6", "--effort", "xhigh", "--dangerously-skip-permissions", "hello"],
@@ -1251,8 +1422,14 @@ test("config parser accepts role sections and validates role fields", () => {
   assert.throws(() => parseHeadlessConfig("[roles.scout]\nallow = \"read-only\"\n"), /unsupported headless config role/);
   assert.throws(() => parseHeadlessConfig("[roles.explorer]\nunknown = \"value\"\n"), /unsupported headless role config key/);
   assert.throws(() => parseHeadlessConfig("[roles.explorer]\nallow = \"maybe\"\n"), /unsupported headless config allow/);
+  for (const effort of ["none", "minimal", "max", "ultra"] as const) {
+    assert.equal(
+      parseHeadlessConfig(`[roles.explorer]\nreasoning_effort = "${effort}"\n`).roles.explorer?.reasoningEffort,
+      effort,
+    );
+  }
   assert.throws(
-    () => parseHeadlessConfig("[roles.explorer]\nreasoning_effort = \"max\"\n"),
+    () => parseHeadlessConfig("[roles.explorer]\nreasoning_effort = \"unsupported\"\n"),
     /unsupported headless config reasoning_effort/,
   );
 });

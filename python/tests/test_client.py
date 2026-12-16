@@ -9,7 +9,7 @@ import pytest
 from conftest import read_record
 
 from headless_cli import Headless
-from headless_cli.models import CommandResult, SdkResult
+from headless_cli.models import CommandResult, ReasoningEffort, SdkResult
 
 
 def test_run_builds_structured_one_shot_command(
@@ -155,6 +155,33 @@ def test_run_supports_sakana_agent(
         "json",
     ]
     assert result.final_message == "final answer"
+
+
+def test_run_forwards_expanded_reasoning_efforts(
+    fake_headless: tuple[Path, Path],
+) -> None:
+    binary, record = fake_headless
+    client = Headless(binary=binary, env={"FAKE_HEADLESS_RECORD": str(record)})
+
+    efforts: tuple[ReasoningEffort, ...] = ("none", "minimal", "max", "ultra")
+    for effort in efforts:
+        result = client.run(
+            "codex",
+            prompt="hello",
+            model="gpt-5.6-terra",
+            reasoning_effort=effort,
+        )
+        command = read_record(record)
+        assert command["argv"] == [
+            "codex",
+            "--model",
+            "gpt-5.6-terra",
+            "--reasoning-effort",
+            effort,
+            "--sdk-format",
+            "json",
+        ]
+        assert result.final_message == "final answer"
 
 
 def test_run_and_cron_forward_exec_wrapper(

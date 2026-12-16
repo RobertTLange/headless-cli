@@ -829,6 +829,97 @@ test("prices Cursor effort model variants with base model rates", () => {
   assert.equal(summary.pricingStatus, "priced");
 });
 
+test("prices Cursor parameterized effort models with base model rates", () => {
+  const trace = JSON.stringify({
+    type: "result",
+    usage: {
+      inputTokens: 1000,
+      outputTokens: 20,
+      cacheReadTokens: 400,
+      cacheWriteTokens: 0,
+    },
+  });
+
+  for (const model of ["gpt-5.6[effort=max]", "gpt-5.6[context=1m,effort=ultra]"]) {
+    const summary = priceUsageSummary(extractUsageSummary("cursor", trace, { model }), {
+      openai: {
+        models: {
+          "gpt-5.6": {
+            cost: {
+              input: 4,
+              cache_read: 0.4,
+              output: 20,
+            },
+          },
+        },
+      },
+    });
+
+    assert.equal(summary.model, model);
+    assert.deepEqual(summary.cost, {
+      input: 0.004,
+      cacheRead: 0.00016,
+      cacheWrite: 0,
+      output: 0.0004,
+      total: 0.00456,
+    });
+    assert.equal(summary.costBasis, "api-list-price-estimate");
+    assert.equal(summary.pricingStatus, "priced");
+  }
+});
+
+test("prefers exact model pricing over stripped variant fallbacks and preserves -max models", () => {
+  const trace = JSON.stringify({
+    type: "result",
+    usage: {
+      inputTokens: 1000,
+      outputTokens: 20,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+    },
+  });
+
+  const pricingData = {
+    openai: {
+      models: {
+        "gpt-5.1-codex": {
+          cost: { input: 1, cache_read: 0.1, output: 10 },
+        },
+        "gpt-5.1-codex-max": {
+          cost: { input: 5, cache_read: 0.5, output: 50 },
+        },
+        "gpt-5.5": {
+          cost: { input: 2, cache_read: 0.2, output: 20 },
+        },
+        "gpt-5.5-high": {
+          cost: { input: 3, cache_read: 0.3, output: 30 },
+        },
+      },
+    },
+  };
+
+  for (const model of ["gpt-5.1-codex-max", "gpt-5.1-codex-max[effort=max]"]) {
+    const summary = priceUsageSummary(extractUsageSummary("cursor", trace, { model }), pricingData);
+    assert.equal(summary.model, model);
+    assert.deepEqual(summary.cost, {
+      input: 0.005,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output: 0.001,
+      total: 0.006,
+    });
+  }
+
+  const exactVariant = priceUsageSummary(extractUsageSummary("cursor", trace, { model: "gpt-5.5-high" }), pricingData);
+  assert.deepEqual(exactVariant.cost, {
+    input: 0.003,
+    cacheRead: 0,
+    cacheWrite: 0,
+    output: 0.0006,
+    total: 0.0036,
+  });
+});
+
 test("extracts Gemini multi-model usage and sums priced costs", () => {
   const trace = JSON.stringify({
     type: "result",

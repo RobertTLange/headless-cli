@@ -15,7 +15,16 @@ Agent = Literal[
     "acp",
 ]
 AllowMode = Literal["none", "read-only", "yolo"]
-ReasoningEffort = Literal["low", "medium", "high", "xhigh"]
+ReasoningEffort = Literal[
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+]
 Role = Literal["orchestrator", "explorer", "worker", "reviewer"]
 Coordination = Literal["session", "tmux", "oneshot"]
 RunStatus = Literal[
