@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { isCoordinationMode, isRole, type CoordinationMode, type Role } from "./roles.js";
-import type { AgentName, AllowMode, BillingMode, Env, ReasoningEffort } from "./types.js";
+import { isReasoningEffort, type AgentName, type AllowMode, type BillingMode, type Env, type ReasoningEffort } from "./types.js";
 
 export interface AgentDefaults {
   billing?: BillingMode;
@@ -233,7 +233,7 @@ function parseRoleName(value: string, lineNumber: number): Role {
 }
 
 function parseConfigReasoningEffort(value: string, lineNumber: number): ReasoningEffort {
-  if (value === "low" || value === "medium" || value === "high" || value === "xhigh") {
+  if (isReasoningEffort(value)) {
     return value;
   }
   throw new Error(`unsupported headless config reasoning_effort at line ${lineNumber}: ${value}`);

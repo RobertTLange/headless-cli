@@ -188,9 +188,41 @@ function withCursorAllow(args: string[], allow: AllowMode | undefined): string[]
   return allow === "yolo" || allow === undefined ? [...args, "--force"] : args;
 }
 
-function isCursorReasoningVariant(model: string): boolean {
-  return /-(low|medium|high|xhigh|extra-high)(-fast)?$/i.test(model);
+function cursorBaseModel(model: string): string {
+  return model.replace(/-(none|minimal|low|medium|high|xhigh|extra-high|max|ultra)(-fast)?$/i, "");
 }
+
+function isCursorReasoningVariant(model: string): boolean {
+  return cursorBaseModel(model) !== model;
+}
+
+function isCursorParameterizedModel(model: string): boolean {
+  const openBracket = model.lastIndexOf("[");
+  return openBracket > 0 && model.endsWith("]");
+}
+
+function withCursorReasoningEffort(model: string, effort: ReasoningEffort): string {
+  const openBracket = model.lastIndexOf("[");
+  if (openBracket <= 0 || !model.endsWith("]")) {
+    return `${model}[effort=${effort}]`;
+  }
+
+  const baseModel = model.slice(0, openBracket);
+  const parameters = model
+    .slice(openBracket + 1, -1)
+    .split(",")
+    .map((parameter) => parameter.trim())
+    .filter(Boolean);
+  const effortIndex = parameters.findIndex((parameter) => /^effort\s*=/i.test(parameter));
+  if (effortIndex >= 0) {
+    parameters[effortIndex] = `effort=${effort}`;
+  } else {
+    parameters.push(`effort=${effort}`);
+  }
+  return `${baseModel}[${parameters.join(",")}]`;
+}
+
+const parameterizedCursorEfforts = new Set<ReasoningEffort>(["none", "minimal", "max", "ultra"]);
 
 function supportsCursorReasoningVariants(model: string): boolean {
   return /^gpt-\d/i.test(model);
@@ -223,10 +255,16 @@ function cursorReasoningVariant(model: string, effort: ReasoningEffort): string 
 
 export function cursorModel(options: Pick<BuildOptions, "model" | "reasoningEffort">): string {
   const model = options.model ?? DEFAULT_CURSOR_MODEL;
-  if (isCursorReasoningVariant(model)) return model;
-  if (!supportsCursorReasoningVariants(model)) return model;
   const effort = options.reasoningEffort ?? (options.model ? undefined : "medium");
   if (!effort) return model;
+  if (isCursorParameterizedModel(model)) {
+    return withCursorReasoningEffort(model, effort);
+  }
+  if (parameterizedCursorEfforts.has(effort)) {
+    return withCursorReasoningEffort(isCursorReasoningVariant(model) ? cursorBaseModel(model) : model, effort);
+  }
+  if (isCursorReasoningVariant(model)) return model;
+  if (!supportsCursorReasoningVariants(model)) return model;
   return cursorReasoningVariant(model, effort) ?? model;
 }
 
@@ -815,6 +853,10 @@ export function buildInteractiveOpencodeRun(options: BuildOptions, env: Env = pr
   return commandWithOptionalEnv(command, args, opencodeEnv(options.allow, 1));
 }
 
+function piThinkingLevel(effort: ReasoningEffort): string {
+  return effort === "none" ? "off" : effort;
+}
+
 function buildPi(options: BuildOptions, env: Env): BuiltCommand {
   const command = agentBinary("pi", env);
   const args = options.sessionMode ? ["--mode", "json"] : ["--no-session", "--mode", "json"];
@@ -828,7 +870,7 @@ function buildPi(options: BuildOptions, env: Env): BuiltCommand {
     args.push("--models", env.PI_CODING_AGENT_MODELS);
   }
   if (options.reasoningEffort) {
-    args.push("--thinking", options.reasoningEffort);
+    args.push("--thinking", piThinkingLevel(options.reasoningEffort));
   }
   if (options.sessionMode === "resume" && options.sessionId) {
     args.push("--session", options.sessionId);
@@ -856,7 +898,7 @@ function buildInteractivePi(options: BuildOptions, env: Env): BuiltCommand {
     args.push("--models", env.PI_CODING_AGENT_MODELS);
   }
   if (options.reasoningEffort) {
-    args.push("--thinking", options.reasoningEffort);
+    args.push("--thinking", piThinkingLevel(options.reasoningEffort));
   }
   if (options.sessionMode === "resume" && options.sessionId) {
     args.push("--session", options.sessionId);

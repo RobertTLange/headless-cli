@@ -4,7 +4,13 @@ export type PromptFileMode = "argument" | "stdin";
 
 export type AllowMode = "none" | "read-only" | "yolo";
 
-export type ReasoningEffort = "low" | "medium" | "high" | "xhigh";
+export const REASONING_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] as const;
+
+export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
+
+export function isReasoningEffort(value: string): value is ReasoningEffort {
+  return (REASONING_EFFORTS as readonly string[]).includes(value);
+}
 
 export type Env = Record<string, string | undefined>;
 

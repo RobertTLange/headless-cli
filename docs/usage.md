@@ -68,7 +68,9 @@ Pass `--output-schema <path>` to have the final message follow a JSON Schema fil
 headless claude --allow none --output-schema schema.json --model claude-haiku-5-5 --prompt-file task.md
 ```
 
-Pass `--reasoning-effort low|medium|high|xhigh` or `--effort low|medium|high|xhigh` to request a normalized reasoning effort for agents with native support. Claude receives `--effort`, Codex receives `model_reasoning_effort`, Cursor combines the model family and effort into Cursor's model variant string, OpenCode receives `--variant` in one-shot mode, Pi receives `--thinking`, and Sakana Code receives `--effort` (Fugu models accept `high` or `xhigh`). Docker and Modal inherit the same one-shot command. In tmux mode, Claude, Codex, Cursor, Pi, and Sakana Code receive their interactive effort flags. Antigravity, Gemini, and OpenCode tmux currently accept the option, leave the command unchanged, and print a warning.
+Pass `--reasoning-effort none|minimal|low|medium|high|xhigh|max|ultra` or `--effort none|minimal|low|medium|high|xhigh|max|ultra` to request a normalized reasoning effort for agents with native support. Antigravity receives `--effort`, Claude receives `--effort`, Codex receives `model_reasoning_effort`, Cursor combines legacy `gpt-5.1..5.5` model families and effort into Cursor variant strings and encodes `none`, `minimal`, `max`, `ultra`, or already-parameterized models with `[effort=<level>]`, OpenCode receives `--variant` (v1) or `<model>#<effort>` (v2), Pi receives `--thinking` (mapping `none` to `off`), and Sakana Code receives `--effort` (Fugu models accept `high` or `xhigh`). Docker and Modal inherit the same one-shot command. In tmux mode, Antigravity, Claude, Codex, Cursor, OpenCode v2 (and OpenCode v1 with `--wait`), Pi, and Sakana Code receive their interactive effort settings. ACP, Gemini, and non-wait OpenCode v1 tmux accept the option, leave the command unchanged, and print a warning.
+
+Effort availability remains model- and backend-specific. Headless forwards the selected value and lets the native backend report unsupported combinations rather than silently downgrading them.
 
 Fast mode is off by default and is controlled per invocation, not through `~/.headless/config.toml`. Pass `--fast` to opt into the provider's native Fast mode for Codex or Claude; other agents reject the flag. Headless explicitly sends Codex `service_tier="default"` or `service_tier="fast"`, and Claude `fastMode: false` or `true`, so an inherited provider config cannot silently enable Fast mode. The same option works for Docker, Modal, tmux, and `cron add` runs.
 
@@ -337,7 +339,7 @@ Options:
 - `--model`, `--agent-model`: model override passed to the agent CLI.
 - `--profile`: Codex configuration profile for this invocation; persisted by named sessions and coordinated run nodes.
 - `--fast`: opt into Fast mode for Codex or Claude; off by default and not config-driven.
-- `--reasoning-effort`, `--effort`: normalized reasoning effort, one of `low`, `medium`, `high`, or `xhigh`.
+- `--reasoning-effort`, `--effort`: normalized reasoning effort, one of `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `ultra`.
 - `--allow`: permission mode, one of `none` (no tools; local ephemeral one-shot Claude and Codex runs), `read-only`, or `yolo`.
 - `--output-schema`: JSON Schema file the final message must follow (local one-shot Claude and Codex runs).
 - `--acp-agent`: with `acp`, resolve an ACP server from the registry by id or name.

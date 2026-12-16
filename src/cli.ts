@@ -172,7 +172,16 @@ import {
   type RunStatus,
 } from "./roles.js";
 import { expandTeamSpecs } from "./teams.js";
-import type { AgentName, AllowMode, BillingMode, BuildOptions, BuiltCommand, Env, ReasoningEffort } from "./types.js";
+import {
+  isReasoningEffort,
+  type AgentName,
+  type AllowMode,
+  type BillingMode,
+  type BuildOptions,
+  type BuiltCommand,
+  type Env,
+  type ReasoningEffort,
+} from "./types.js";
 
 interface ParsedArgs {
   billing?: BillingMode;
@@ -318,7 +327,7 @@ function usage(): string {
     "  --profile <name>      Codex configuration profile.",
     "  --fast                Enable Fast mode for Codex or Claude.",
     "  --no-fast             Disable ambient Fast mode for Codex or Claude.",
-    "  --reasoning-effort, --effort <level> Reasoning effort: low, medium, high, or xhigh.",
+    "  --reasoning-effort, --effort <level> Reasoning effort: none, minimal, low, medium, high, xhigh, max, or ultra.",
     "  --billing <auto|subscription|api> Subscription first (default); Claude API uses Bedrock.",
     "  --allow <mode>        Permission mode: none (no tools; claude and codex one-shot runs), read-only, or yolo.",
     "  --output-schema <path> JSON Schema file for the final message (claude and codex one-shot runs).",
@@ -786,7 +795,7 @@ function validateSafeName(value: string | undefined, label: string): string {
 }
 
 function parseReasoningEffort(value: string): ReasoningEffort {
-  if (value === "low" || value === "medium" || value === "high" || value === "xhigh") {
+  if (isReasoningEffort(value)) {
     return value;
   }
   throw new CliError(`unsupported reasoning effort: ${value}`);
@@ -933,6 +942,9 @@ function unsupportedReasoningEffortWarning(
   }
   if (agent === "gemini") {
     return "headless: reasoning effort is not supported by gemini and was ignored\n";
+  }
+  if (agent === "acp") {
+    return "headless: reasoning effort is not supported by acp and was ignored\n";
   }
   return undefined;
 }

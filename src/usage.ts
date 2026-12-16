@@ -235,8 +235,8 @@ function extractProvider(records: JsonRecord[], context: UsageContext, agent: Ag
 
 function antigravityPricingModel(model: string): { provider?: string; model?: string } {
   const baseModel = model
-    .replace(/\s+\((?:none|low|medium|high|xhigh|max|thinking)\)$/i, "")
-    .replace(/-(?:none|low|medium|high|xhigh|max)$/i, "")
+    .replace(/\s+\((?:none|minimal|low|medium|high|xhigh|max|ultra|thinking)\)$/i, "")
+    .replace(/-(?:none|minimal|low|medium|high|xhigh|max|ultra)$/i, "")
     .trim();
   const normalized = baseModel.toLowerCase().replace(/[\s_]+/g, "-");
   if (normalized === "gemini-4-neon") return { provider: "google", model: "gemini-4-neon" };
@@ -689,7 +689,14 @@ function findPricingModel(
 
 function pricingModelCandidates(model: string): string[] {
   const candidates = [model];
-  const cursorVariant = model.match(/^(.+?)-(extra-high|xhigh|medium|high|low)(-fast)?$/i);
+  const withoutParams = model.match(/^(.+?)\[[^\]]*\]$/)?.[1];
+  if (withoutParams) {
+    candidates.push(withoutParams);
+  }
+  const variantSource = withoutParams ?? model;
+  const cursorVariant = variantSource.match(
+    /^(.+?)-(extra-high|xhigh|medium|high|low|minimal|none|max|ultra)(-fast)?$/i,
+  );
   if (cursorVariant?.[1]) {
     candidates.push(cursorVariant[1]);
   }

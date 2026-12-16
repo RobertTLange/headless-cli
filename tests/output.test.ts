@@ -829,6 +829,45 @@ test("prices Cursor effort model variants with base model rates", () => {
   assert.equal(summary.pricingStatus, "priced");
 });
 
+test("prices Cursor parameterized effort models with base model rates", () => {
+  const trace = JSON.stringify({
+    type: "result",
+    usage: {
+      inputTokens: 1000,
+      outputTokens: 20,
+      cacheReadTokens: 400,
+      cacheWriteTokens: 0,
+    },
+  });
+
+  for (const model of ["gpt-5.6[effort=max]", "gpt-5.6[context=1m,effort=ultra]"]) {
+    const summary = priceUsageSummary(extractUsageSummary("cursor", trace, { model }), {
+      openai: {
+        models: {
+          "gpt-5.6": {
+            cost: {
+              input: 4,
+              cache_read: 0.4,
+              output: 20,
+            },
+          },
+        },
+      },
+    });
+
+    assert.equal(summary.model, model);
+    assert.deepEqual(summary.cost, {
+      input: 0.004,
+      cacheRead: 0.00016,
+      cacheWrite: 0,
+      output: 0.0004,
+      total: 0.00456,
+    });
+    assert.equal(summary.costBasis, "api-list-price-estimate");
+    assert.equal(summary.pricingStatus, "priced");
+  }
+});
+
 test("extracts Gemini multi-model usage and sums priced costs", () => {
   const trace = JSON.stringify({
     type: "result",

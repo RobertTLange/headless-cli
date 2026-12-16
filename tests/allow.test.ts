@@ -250,12 +250,12 @@ test("CLI rejects invalid allow mode", async () => {
 
 test("CLI rejects invalid reasoning effort", async () => {
   const stderr: string[] = [];
-  const code = await runCli(["codex", "--reasoning-effort", "max", "--prompt", "hello"], {
+  const code = await runCli(["codex", "--reasoning-effort", "unsupported", "--prompt", "hello"], {
     stderr: (text) => stderr.push(text),
   });
 
   assert.equal(code, 2);
-  assert.match(stderr.join(""), /unsupported reasoning effort: max/);
+  assert.match(stderr.join(""), /unsupported reasoning effort: unsupported/);
 });
 
 test("preserves ambient fast settings unless a mode is explicit", () => {
@@ -376,6 +376,26 @@ test("CLI print-command includes reasoning effort flags", async () => {
   assert.match(stdout.join(""), /-c 'model_reasoning_effort="high"'/);
 });
 
+test("CLI accepts expanded reasoning efforts including none, minimal, max, and ultra", async () => {
+  for (const effort of ["none", "minimal", "max", "ultra"] as const) {
+    const stdout: string[] = [];
+    const code = await runCli(
+      ["codex", "--model", "gpt-5.6-terra", "--reasoning-effort", effort, "--prompt", "hello", "--print-command"],
+      { stdout: (text) => stdout.push(text) },
+    );
+
+    assert.equal(code, 0);
+    assert.match(stdout.join(""), new RegExp(`--model gpt-5\\.6-terra .*model_reasoning_effort="${effort}"`));
+  }
+
+  const piStdout: string[] = [];
+  const piCode = await runCli(["pi", "--effort", "none", "--prompt", "hello", "--print-command"], {
+    stdout: (text) => piStdout.push(text),
+  });
+  assert.equal(piCode, 0);
+  assert.match(piStdout.join(""), /--thinking off/);
+});
+
 test("CLI accepts --effort as an alias for --reasoning-effort", async () => {
   const stdout: string[] = [];
   const code = await runCli(["codex", "--effort", "high", "--prompt", "hello", "--print-command"], {
@@ -399,6 +419,27 @@ test("CLI maps Cursor reasoning effort to model variants", async () => {
   assert.equal(stderr.join(""), "");
 });
 
+test("CLI maps Cursor parameterized reasoning efforts (none, minimal, max, ultra)", async () => {
+  for (const effort of ["none", "minimal", "max", "ultra"] as const) {
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const code = await runCli(
+      ["cursor", "--model", "gpt-5.6", "--reasoning-effort", effort, "--prompt", "hello", "--print-command"],
+      {
+        stdout: (text) => stdout.push(text),
+        stderr: (text) => stderr.push(text),
+      },
+    );
+
+    assert.equal(code, 0);
+    assert.equal(
+      stdout.join(""),
+      `agent -p --trust --force --output-format stream-json --model 'gpt-5.6[effort=${effort}]' hello\n`,
+    );
+    assert.equal(stderr.join(""), "");
+  }
+});
+
 test("CLI forwards reasoning effort to Antigravity without warning", async () => {
   assert.deepEqual(
     buildInteractiveAgentCommand("antigravity", { prompt: "hello", model: "gemini-4-neon", reasoningEffort: "xhigh" }, {}),
@@ -420,7 +461,7 @@ test("CLI forwards reasoning effort to Antigravity without warning", async () =>
   assert.equal(stderr.join(""), "");
 });
 
-test("CLI warns when Gemini reasoning effort is unsupported", async () => {
+test("CLI warns when Gemini or ACP reasoning effort is unsupported", async () => {
   const stdout: string[] = [];
   const stderr: string[] = [];
   const code = await runCli(["gemini", "--reasoning-effort", "high", "--prompt", "hello", "--print-command"], {
@@ -434,6 +475,18 @@ test("CLI warns when Gemini reasoning effort is unsupported", async () => {
     "gemini --model gemini-3.1-pro-preview --skip-trust -p hello --output-format stream-json --approval-mode yolo\n",
   );
   assert.match(stderr.join(""), /reasoning effort is not supported by gemini and was ignored/);
+
+  const acpStdout: string[] = [];
+  const acpStderr: string[] = [];
+  const acpCode = await runCli(
+    ["acp", "--acp-command", "example-acp", "--reasoning-effort", "high", "--prompt", "hello", "--print-command"],
+    {
+      stdout: (text) => acpStdout.push(text),
+      stderr: (text) => acpStderr.push(text),
+    },
+  );
+  assert.equal(acpCode, 0);
+  assert.match(acpStderr.join(""), /reasoning effort is not supported by acp and was ignored/);
 });
 
 test("CLI tmux print-command includes reasoning effort flags", async () => {
