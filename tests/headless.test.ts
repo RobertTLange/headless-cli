@@ -425,17 +425,50 @@ test("maps Cursor reasoning effort to model variants and leaves Gemini unchanged
   );
 
   assert.deepEqual(
+    buildAgentCommand("cursor", { prompt: "hello", model: "gpt-5.1-codex-max", reasoningEffort: "max" }, {}),
+    {
+      command: "agent",
+      args: [
+        "-p",
+        "--trust",
+        "--force",
+        "--output-format",
+        "stream-json",
+        "--model",
+        "gpt-5.1-codex-max[effort=max]",
+        "hello",
+      ],
+    },
+  );
+
+  assert.deepEqual(
+    buildAgentCommand("cursor", { prompt: "hello", model: "qwen3-max", reasoningEffort: "max" }, {}),
+    {
+      command: "agent",
+      args: ["-p", "--trust", "--force", "--output-format", "stream-json", "--model", "qwen3-max[effort=max]", "hello"],
+    },
+  );
+
+  assert.deepEqual(
     buildAgentCommand("cursor", { prompt: "hello", model: "gpt-5.5-extra-high", reasoningEffort: "max" }, {}),
     {
       command: "agent",
-      args: ["-p", "--trust", "--force", "--output-format", "stream-json", "--model", "gpt-5.5[effort=max]", "hello"],
+      args: ["-p", "--trust", "--force", "--output-format", "stream-json", "--model", "gpt-5.5-extra-high", "hello"],
+    },
+  );
+
+  assert.deepEqual(
+    buildAgentCommand("cursor", { prompt: "hello", model: "gpt-5.5-high-fast", reasoningEffort: "max" }, {}),
+    {
+      command: "agent",
+      args: ["-p", "--trust", "--force", "--output-format", "stream-json", "--model", "gpt-5.5-high-fast", "hello"],
     },
   );
 
   assert.deepEqual(
     buildAgentCommand(
       "cursor",
-      { prompt: "hello", model: "gpt-5.6[context=1m,effort=high]", reasoningEffort: "ultra" },
+      { prompt: "hello", model: "gpt-5.6[context=1m,effort=max]", reasoningEffort: "medium" },
       {},
     ),
     {
@@ -447,7 +480,7 @@ test("maps Cursor reasoning effort to model variants and leaves Gemini unchanged
         "--output-format",
         "stream-json",
         "--model",
-        "gpt-5.6[context=1m,effort=ultra]",
+        "gpt-5.6[context=1m,effort=max]",
         "hello",
       ],
     },

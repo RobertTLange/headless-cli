@@ -188,12 +188,8 @@ function withCursorAllow(args: string[], allow: AllowMode | undefined): string[]
   return allow === "yolo" || allow === undefined ? [...args, "--force"] : args;
 }
 
-function cursorBaseModel(model: string): string {
-  return model.replace(/-(none|minimal|low|medium|high|xhigh|extra-high|max|ultra)(-fast)?$/i, "");
-}
-
 function isCursorReasoningVariant(model: string): boolean {
-  return cursorBaseModel(model) !== model;
+  return supportsCursorReasoningVariants(model) && /-(low|medium|high|xhigh|extra-high)(-fast)?$/i.test(model);
 }
 
 function isCursorParameterizedModel(model: string): boolean {
@@ -213,12 +209,10 @@ function withCursorReasoningEffort(model: string, effort: ReasoningEffort): stri
     .split(",")
     .map((parameter) => parameter.trim())
     .filter(Boolean);
-  const effortIndex = parameters.findIndex((parameter) => /^effort\s*=/i.test(parameter));
-  if (effortIndex >= 0) {
-    parameters[effortIndex] = `effort=${effort}`;
-  } else {
-    parameters.push(`effort=${effort}`);
+  if (parameters.some((parameter) => /^effort\s*=/i.test(parameter))) {
+    return model;
   }
+  parameters.push(`effort=${effort}`);
   return `${baseModel}[${parameters.join(",")}]`;
 }
 
@@ -260,10 +254,10 @@ export function cursorModel(options: Pick<BuildOptions, "model" | "reasoningEffo
   if (isCursorParameterizedModel(model)) {
     return withCursorReasoningEffort(model, effort);
   }
-  if (parameterizedCursorEfforts.has(effort)) {
-    return withCursorReasoningEffort(isCursorReasoningVariant(model) ? cursorBaseModel(model) : model, effort);
-  }
   if (isCursorReasoningVariant(model)) return model;
+  if (parameterizedCursorEfforts.has(effort)) {
+    return withCursorReasoningEffort(model, effort);
+  }
   if (!supportsCursorReasoningVariants(model)) return model;
   return cursorReasoningVariant(model, effort) ?? model;
 }
