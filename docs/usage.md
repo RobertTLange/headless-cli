@@ -16,7 +16,7 @@ printf "Review this diff" | headless pi --model claude-opus
 
 | Agent | Command shape |
 | --- | --- |
-| `acp` | `headless acp-client -- <acp-server-command>`, selected with `--acp-agent` or `--acp-command` |
+| `acp` | `headless acp-client [--model <id>] -- <acp-server-command>`, selected with `--acp-agent` or `--acp-command` |
 | `antigravity` | `agy -p ... --dangerously-skip-permissions` |
 | `claude` | `claude -p ... --output-format stream-json --verbose --dangerously-skip-permissions` |
 | `codex` | `codex exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check ...` |
@@ -53,6 +53,14 @@ Use a custom ACP server command when the command is not in the registry or when 
 headless acp --acp-command "atlas alta agent run" --prompt "Fix the failing tests"
 printf "Review this diff" | headless acp --acp-command "atlas alta agent run"
 ```
+
+For example, run GitHub Copilot CLI through its [ACP server](https://docs.github.com/en/copilot/reference/copilot-cli-reference/acp-server):
+
+```bash
+headless acp --acp-command "copilot --acp --stdio" --model claude-sonnet-5.5 --prompt "Review this repository"
+```
+
+`--model` is applied through the agent's ACP `model` [session config option](https://agentclientprotocol.com/protocol/v1/session-config-options) and takes one of the ids the agent offers. The run fails before the prompt is sent when the agent has no model option, does not offer that id, or does not switch to it. Set other session settings, such as reasoning effort, in the server command: `--acp-command "copilot --acp --stdio --reasoning-effort high"`.
 
 Environment equivalents are also supported: `HEADLESS_ACP_AGENT`, `HEADLESS_ACP_COMMAND`, `HEADLESS_ACP_REGISTRY_URL`, `HEADLESS_ACP_REGISTRY_FILE`, and `HEADLESS_ACP_REGISTRY_JSON`.
 

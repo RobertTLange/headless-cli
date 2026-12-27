@@ -339,7 +339,8 @@ function buildAcp(options: BuildOptions, env: Env): BuiltCommand {
   }
   const headlessCommand = commandFromCustom(env.HEADLESS_BIN || "headless");
   const command = headlessCommand.command;
-  const args = [...headlessCommand.args, "acp-client", "--", acpCommand.command, ...acpCommand.args];
+  const modelArgs = options.model ? ["--model", options.model] : [];
+  const args = [...headlessCommand.args, "acp-client", ...modelArgs, "--", acpCommand.command, ...acpCommand.args];
   if (Object.keys(commandEnv).length > 0) {
     return { command, args, env: commandEnv, stdinText: options.prompt };
   }

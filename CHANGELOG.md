@@ -7,6 +7,7 @@
 - Hardened OpenCode version detection to fail closed with an actionable `HEADLESS_OPENCODE_VERSION=1|2` error when an installed binary fails, times out (5s), or prints unparseable `--version` output, and exposed `opencodeVersion` in `--print-command --json` (#37, #41).
 - Updated ephemeral one-shot OpenCode runs to pass `--archived` (on OpenCode `>= 2.2.6`, keeping one-shot runs out of the session list) and `--title headless` (skipping the extra title-generation LLM call) while leaving named and resumed `--session` runs unchanged (#37, #41).
 - Hardened OpenCode v2 `--allow read-only` to set matching `tool.use` `policies` alongside default-deny `permissions` in `OPENCODE_CONFIG_CONTENT`, blocking per-agent permission overrides, subagents, saved approvals, and unlisted tools (#37, #41).
+- Fixed `headless acp --model` being ignored while usage still reported the requested model: the model is now set through the agent's ACP `model` session config option, and the run fails before the prompt when the agent cannot switch to it. Documented running GitHub Copilot CLI through `--acp-command "copilot --acp --stdio"`.
 - Thanks to @anantgar for proposing `max` reasoning effort and parameterized Cursor effort support (#27).
 - Thanks to @ohpauleez for testing v0.8.0 and reporting these OpenCode v2 edge cases (#37).
 
