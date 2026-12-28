@@ -24,6 +24,9 @@ def build_run_args(
     fast: bool = False,
     reasoning_effort: str | None = None,
     allow: str | None = None,
+    mcp_config: str | PathLike[str] | None = None,
+    system_prompt_file: str | PathLike[str] | None = None,
+    max_turns: int | None = None,
     output_schema: str | PathLike[str] | None = None,
     acp_agent: str | None = None,
     acp_command: str | None = None,
@@ -74,6 +77,9 @@ def build_run_args(
         args.append("--fast")
     append_value(args, "--reasoning-effort", reasoning_effort)
     append_value(args, "--allow", allow)
+    append_value(args, "--mcp-config", mcp_config)
+    append_value(args, "--system-prompt-file", system_prompt_file)
+    append_value(args, "--max-turns", max_turns)
     append_value(args, "--output-schema", output_schema)
     append_value(args, "--acp-agent", acp_agent)
     append_value(args, "--acp-command", acp_command)

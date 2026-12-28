@@ -14,7 +14,7 @@ Agent = Literal[
     "sakana",
     "acp",
 ]
-AllowMode = Literal["none", "read-only", "yolo"]
+AllowMode = Literal["none", "mcp", "read-only", "yolo"]
 ReasoningEffort = Literal[
     "none",
     "minimal",

@@ -631,3 +631,39 @@ def test_result_proxies_command_fields(fake_headless: tuple[Path, Path]) -> None
     assert result.stdout == result.command.stdout
     assert result.stderr == result.command.stderr
     assert result.argv == result.command.argv
+
+
+def test_run_forwards_allow_mcp_and_related_options(
+    fake_headless: tuple[Path, Path],
+) -> None:
+    binary, record = fake_headless
+    client = Headless(binary=binary, env={"FAKE_HEADLESS_RECORD": str(record)})
+
+    client.run(
+        "antigravity",
+        prompt="check site",
+        model="gemini-4-neon-high",
+        allow="mcp",
+        mcp_config="/tmp/mcp.json",
+        system_prompt_file="/tmp/sys.txt",
+        max_turns=40,
+        output_schema="/tmp/schema.json",
+    )
+
+    assert read_record(record)["argv"] == [
+        "antigravity",
+        "--model",
+        "gemini-4-neon-high",
+        "--allow",
+        "mcp",
+        "--mcp-config",
+        "/tmp/mcp.json",
+        "--system-prompt-file",
+        "/tmp/sys.txt",
+        "--max-turns",
+        "40",
+        "--output-schema",
+        "/tmp/schema.json",
+        "--sdk-format",
+        "json",
+    ]
