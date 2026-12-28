@@ -26,6 +26,7 @@ export interface RunAcpClientOptions {
   cwd?: string;
   env: Env;
   allow?: AllowMode;
+  model?: string;
   stdout: (text: string) => void;
   stderr: (text: string) => void;
 }
@@ -201,6 +202,41 @@ class HeadlessAcpClient {
   }
 }
 
+type ModelSelector = Extract<acp.SessionConfigOption, { type: "select" }>;
+
+function findModelSelector(options: acp.SessionConfigOption[] | null | undefined): ModelSelector | undefined {
+  const selectors = (options ?? []).filter((option): option is ModelSelector => option.type === "select");
+  // ACP categories are optional hints, so fall back to the conventional id.
+  return selectors.find((option) => option.category === "model") ?? selectors.find((option) => option.id === "model");
+}
+
+async function applyModel(
+  connection: acp.ClientSideConnection,
+  session: acp.NewSessionResponse,
+  model: string,
+): Promise<void> {
+  const selector = findModelSelector(session.configOptions);
+  if (!selector) {
+    throw new Error(`ACP agent does not offer model selection, so --model ${model} cannot be applied; choose the model in the ACP server command instead`);
+  }
+  const offered = new Set(
+    selector.options.flatMap((entry) => ("options" in entry ? entry.options.map((option) => option.value) : [entry.value])),
+  );
+  if (!offered.has(model)) {
+    throw new Error(`ACP agent does not offer model ${model}; available: ${[...offered].join(", ")}`);
+  }
+  if (selector.currentValue === model) return;
+  const updated = await connection.setSessionConfigOption({
+    sessionId: session.sessionId,
+    configId: selector.id,
+    value: model,
+  });
+  const current = updated.configOptions.find((option: acp.SessionConfigOption) => option.id === selector.id)?.currentValue;
+  if (current !== model) {
+    throw new Error(`ACP agent kept model ${current ?? "unknown"} instead of ${model}`);
+  }
+}
+
 function childExit(child: ReturnType<typeof spawn>): Promise<number> {
   return new Promise((resolve) => {
     child.on("error", () => resolve(127));
@@ -233,6 +269,9 @@ export async function runAcpClient(options: RunAcpClientOptions): Promise<number
     await connection.initialize({ protocolVersion: acp.PROTOCOL_VERSION, clientCapabilities: acpClientCapabilities });
     const session = await connection.newSession({ cwd: options.cwd ?? process.cwd(), mcpServers: [] });
     options.stdout(acpOutputRecord("session", { sessionId: session.sessionId }));
+    if (options.model) {
+      await applyModel(connection, session, options.model);
+    }
     const result = await connection.prompt({ sessionId: session.sessionId, prompt: [{ type: "text", text: options.prompt }] });
     const finalText = client.finalAssistantText();
     if (finalText) {

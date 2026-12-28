@@ -3834,6 +3834,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
   if (argv[0] === "acp-client") {
     const separator = argv.indexOf("--", 1);
     const commandParts = separator >= 0 ? argv.slice(separator + 1) : argv.slice(1);
+    const adapterArgs = separator >= 0 ? argv.slice(1, separator) : [];
     const command = commandParts[0];
     if (!command) {
       stderr("headless: ACP adapter missing server command\n");
@@ -3845,6 +3846,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
       prompt,
       env,
       allow: env.HEADLESS_ACP_ALLOW === "read-only" ? "read-only" : undefined,
+      model: adapterArgs[0] === "--model" ? adapterArgs[1] : undefined,
       stdout,
       stderr,
     });
