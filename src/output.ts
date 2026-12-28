@@ -151,6 +151,9 @@ function candidateFromRecord(record: JsonRecord, agent: AgentName): string {
     const result = asRecord(record.result);
     const status = asString(result.status).trim().toUpperCase();
     if (!antigravityErrorStatuses.has(status)) {
+      if (result.structured_output !== undefined && result.structured_output !== null) {
+        return JSON.stringify(result.structured_output);
+      }
       const text = joinText(result.response || result.content || result.text);
       if (text) return text;
     }

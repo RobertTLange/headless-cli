@@ -1,8 +1,10 @@
+import type { McpConfig, McpRuntimePatch } from "./mcp.js";
+
 export type AgentName = "acp" | "antigravity" | "claude" | "codex" | "cursor" | "gemini" | "opencode" | "pi" | "sakana";
 
 export type PromptFileMode = "argument" | "stdin";
 
-export type AllowMode = "none" | "read-only" | "yolo";
+export type AllowMode = "none" | "mcp" | "read-only" | "yolo";
 
 export const REASONING_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] as const;
 
@@ -23,6 +25,16 @@ export interface BuildOptions {
   model?: string;
   profile?: string;
   allow?: AllowMode;
+  // MCP config file for `--allow mcp`; resolved to an absolute path by the CLI.
+  mcpConfigFile?: string;
+  // Pre-validated MCP configuration for `--allow mcp`.
+  mcpConfig?: McpConfig;
+  // Runtime-prepared isolated config paths for `--allow mcp`.
+  mcpRuntime?: McpRuntimePatch;
+  // Optional system instructions (native `--system-prompt` on Claude, prepended elsewhere).
+  systemPrompt?: string;
+  // Optional turn cap (native `--max-turns` on Claude).
+  maxTurns?: number;
   // JSON Schema file for the final message; resolved to an absolute path by the CLI.
   outputSchemaFile?: string;
   // Pre-validated compact JSON Schema text (avoids double-reading the file for Claude).

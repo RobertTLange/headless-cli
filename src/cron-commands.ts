@@ -98,6 +98,9 @@ async function cronAdd(input: CronCommandInput, handlers: CronCommandHandlers): 
       throw new Error("--exec-wrapper cannot be used with --docker or --modal");
     }
   }
+  if (input.allow === "mcp") {
+    throw new Error("--allow mcp cannot be used with cron add");
+  }
   if (input.allow === "none") {
     if (!supportsAllowNone(input.agent)) {
       throw new Error("--allow none is supported only by claude and codex");

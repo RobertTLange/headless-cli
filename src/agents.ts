@@ -15,6 +15,7 @@ import { delimiter, join } from "node:path";
 import { commandFromCustom, resolveAcpCommand } from "./acp.js";
 import { BUILTIN_AGENT_DEFAULTS } from "./config.js";
 import { validateCodexProfileName } from "./codex-profile.js";
+import { claudeMcpAllowedTools, claudeMcpDeniedTools, readMcpConfig, type McpConfig } from "./mcp.js";
 import {
   detectOpencodeVersionInfo,
   formatOpencodeModel,
@@ -36,7 +37,8 @@ const claudeReadOnlyTools = "Read,Grep,Glob,LS,WebFetch,WebSearch";
 // Claude is left with no tools. Codex has no switch for two built-ins: apply_patch (refused by the read-only
 // sandbox) and its script sandbox (no filesystem, process or network access).
 const toolFreeAgents: AgentName[] = ["claude", "codex"];
-const outputSchemaAgents: AgentName[] = ["claude", "codex"];
+const mcpOnlyAgents: AgentName[] = ["claude", "codex", "antigravity"];
+const outputSchemaAgents: AgentName[] = ["claude", "codex", "antigravity"];
 const claudeNoToolsArgs = [
   "--tools",
   "",
@@ -46,6 +48,29 @@ const claudeNoToolsArgs = [
   "",
   "--no-chrome",
   "--no-session-persistence",
+];
+const codexMcpDisabledFeatures = [
+  "hooks",
+  "shell_tool",
+  "unified_exec",
+  "plugins",
+  "apps",
+  "browser_use",
+  "browser_use_external",
+  "browser_use_full_cdp_access",
+  "computer_use",
+  "in_app_browser",
+  "in_app_local_automation",
+  "memories",
+  "image_generation",
+  "multi_agent",
+  "multi_agent_v2",
+  "goals",
+  "view_image",
+  "sleep_tool",
+  "skill_search",
+  "skill_mcp_dependency_install",
+  "remote_plugin",
 ];
 // Claude expands `@path` in the prompt into the file's contents whatever the tool list says,
 // and loads auto-memory independently of `--setting-sources ""`.
@@ -161,7 +186,7 @@ function withClaudeEffort(args: string[], effort: ReasoningEffort | undefined): 
 function withClaudeSettings(args: string[], fast: boolean | undefined, allow: AllowMode | undefined): string[] {
   const settings: Record<string, boolean> = {};
   if (fast !== undefined) settings.fastMode = fast;
-  if (allow === "none") settings.autoMemoryEnabled = false;
+  if (allow === "none" || allow === "mcp") settings.autoMemoryEnabled = false;
   if (Object.keys(settings).length === 0) return args;
   return [...args, "--settings", JSON.stringify(settings)];
 }
@@ -171,9 +196,35 @@ function withCodexServiceTier(args: string[], fast: boolean | undefined): string
   return [...args, "-c", `service_tier="${fast ? "fast" : "default"}"`];
 }
 
-function withClaudeAllow(args: string[], allow: AllowMode | undefined): string[] {
+function withClaudeAllow(
+  args: string[],
+  allow: AllowMode | undefined,
+  options?: Pick<BuildOptions, "mcpConfigFile" | "mcpConfig" | "mcpRuntime">,
+): string[] {
   if (allow === "none") {
     return [...args, ...claudeNoToolsArgs];
+  }
+  if (allow === "mcp") {
+    const config = options?.mcpConfig ?? (options?.mcpConfigFile ? readMcpConfig(options.mcpConfigFile) : undefined);
+    const mcpPath = options?.mcpRuntime?.claudeMcpConfigFile ?? options?.mcpConfigFile;
+    const allowed = config ? claudeMcpAllowedTools(config) : [];
+    const denied = config ? claudeMcpDeniedTools(config) : [];
+    return [
+      ...args,
+      "--tools",
+      "",
+      "--strict-mcp-config",
+      ...(mcpPath ? ["--mcp-config", mcpPath] : []),
+      ...(allowed.length > 0 ? ["--allowedTools", allowed.join(",")] : []),
+      ...(denied.length > 0 ? ["--disallowedTools", denied.join(",")] : []),
+      "--permission-prompts",
+      "none",
+      "--disable-slash-commands",
+      "--setting-sources",
+      "",
+      "--no-chrome",
+      "--no-session-persistence",
+    ];
   }
   if (allow === "read-only") {
     return [...args, "--allowedTools", claudeReadOnlyTools];
@@ -375,20 +426,39 @@ function withAntigravityEffort(args: string[], effort: ReasoningEffort | undefin
   return effort ? [...args, "--effort", effort] : args;
 }
 
-function withAntigravityAllow(args: string[], allow: AllowMode | undefined): string[] {
+function withAntigravityAllow(args: string[], allow: AllowMode | undefined, settingsFile?: string): string[] {
+  if (allow === "mcp") {
+    return [
+      ...args,
+      "--no-server",
+      "--disable-slash-commands",
+      "--sandbox",
+      ...(settingsFile ? ["--settings", settingsFile] : []),
+    ];
+  }
   if (allow === "read-only") {
     return [...args, "--mode", "plan", "--sandbox"];
   }
   return allow === "yolo" || allow === undefined ? [...args, "--dangerously-skip-permissions"] : args;
 }
 
+function prependSystemPrompt(prompt: string, systemPrompt: string | undefined): string {
+  const trimmed = systemPrompt?.trim();
+  return trimmed ? `${trimmed}\n\n${prompt}` : prompt;
+}
+
 function buildAntigravity(options: BuildOptions, env: Env): BuiltCommand {
   const args = withAntigravityEffort(withModel([], options.model), options.reasoningEffort);
-  args.push("-p", options.prompt, "--output-format", "stream-json");
+  const promptText = prependSystemPrompt(options.prompt, options.systemPrompt);
+  args.push("-p", promptText, "--output-format", "stream-json");
   if (options.timeoutSeconds !== undefined) {
     args.push("--print-timeout", `${options.timeoutSeconds}s`);
   }
-  args.push(...withAntigravityAllow([], options.allow));
+  args.push(...withAntigravityAllow([], options.allow, options.mcpRuntime?.antigravitySettingsFile));
+  const schemaArg = options.outputSchemaFile ?? options.outputSchemaJson;
+  if (schemaArg !== undefined) {
+    args.push("--json-schema", schemaArg);
+  }
   if (options.sessionMode === "resume" && options.sessionId) {
     args.push("--conversation", options.sessionId);
   } else if (options.sessionMode === "resume") {
@@ -590,7 +660,8 @@ function buildClaudeCommand(
   allow: AllowMode | undefined,
   extra?: Pick<BuiltCommand, "stdinFile" | "stdinText">,
 ): BuiltCommand {
-  const commandEnv = allow === "none" ? { ...claudeEnv(env), ...claudeNoToolsEnv } : claudeEnv(env);
+  const lockedDown = allow === "none" || allow === "mcp";
+  const commandEnv = lockedDown ? { ...claudeEnv(env), ...claudeNoToolsEnv } : claudeEnv(env);
   return { ...commandWithOptionalEnv(claudeCommand(env), args, commandEnv), ...extra };
 }
 
@@ -603,20 +674,22 @@ function buildClaude(options: BuildOptions, env: Env): BuiltCommand {
     args.push("--session-id", options.sessionId);
   }
 
+  const extraClaudeArgs = [
+    ...withClaudeEffort([], options.reasoningEffort),
+    ...withClaudeAllow([], options.allow, options),
+    ...(options.maxTurns !== undefined ? ["--max-turns", String(options.maxTurns)] : []),
+    ...(options.systemPrompt !== undefined ? ["--system-prompt", options.systemPrompt] : []),
+    ...withClaudeOutputSchema([], options),
+  ];
+
   if (options.promptFile) {
-    args.push("--output-format", "stream-json", "--verbose");
-    args.push(...withClaudeEffort([], options.reasoningEffort));
-    args.push(...withClaudeAllow([], options.allow));
-    args.push(...withClaudeOutputSchema([], options));
+    args.push("--output-format", "stream-json", "--verbose", ...extraClaudeArgs);
     return buildClaudeCommand(args, env, options.allow, { stdinFile: options.promptFile });
   }
 
-  // Tool-free prompts are text the caller does not control: on stdin they cannot be read as a Claude option.
-  const promptOnStdin = options.allow === "none";
-  args.push(...(promptOnStdin ? [] : [options.prompt]), "--output-format", "stream-json", "--verbose");
-  args.push(...withClaudeEffort([], options.reasoningEffort));
-  args.push(...withClaudeAllow([], options.allow));
-  args.push(...withClaudeOutputSchema([], options));
+  // Locked-down prompts may contain untrusted text: on stdin they cannot be read as a Claude option.
+  const promptOnStdin = options.allow === "none" || options.allow === "mcp";
+  args.push(...(promptOnStdin ? [] : [options.prompt]), "--output-format", "stream-json", "--verbose", ...extraClaudeArgs);
   return buildClaudeCommand(args, env, options.allow, promptOnStdin ? { stdinText: options.prompt } : undefined);
 }
 
@@ -627,7 +700,7 @@ function codexModel(options: BuildOptions, env: Env): string | undefined {
 function buildCodex(options: BuildOptions, env: Env): BuiltCommand {
   const model = codexModel(options, env);
   const args = [
-    ...(options.allow === "none"
+    ...(options.allow === "none" || options.allow === "mcp"
       ? ["--no-daemon", "--sandbox", "read-only", "--ask-for-approval", "never"]
       : options.allow === "read-only"
         ? ["--sandbox", "read-only", "--ask-for-approval", "never", "--search"]
@@ -635,12 +708,21 @@ function buildCodex(options: BuildOptions, env: Env): BuiltCommand {
     ...(options.profile ? ["--profile", options.profile] : []),
     "exec",
     ...(options.sessionMode === "resume" && options.sessionId ? ["resume"] : []),
+    ...(options.allow === "mcp" ? ["--no-subagents"] : []),
     ...withModel([], model),
     ...withCodexServiceTier([], options.fast),
     ...(options.reasoningEffort ? ["-c", `model_reasoning_effort="${options.reasoningEffort}"`] : []),
     "--json",
     "--skip-git-repo-check",
-    ...(options.allow === "none" ? codexNoToolsArgs : []),
+    ...(options.allow === "none"
+      ? codexNoToolsArgs
+      : options.allow === "mcp"
+        ? [
+            "--ephemeral",
+            "--ignore-rules",
+            ...codexMcpDisabledFeatures.flatMap((feature) => ["--disable", feature]),
+          ]
+        : []),
     ...(options.outputSchemaFile ? ["--output-schema", options.outputSchemaFile] : []),
   ];
   if (options.sessionMode === "resume" && options.sessionId) {
@@ -648,13 +730,13 @@ function buildCodex(options: BuildOptions, env: Env): BuiltCommand {
   }
 
   const command = agentBinary("codex", env);
-  if (options.promptFile) {
+  if (options.promptFile && !options.systemPrompt) {
     args.push("-");
     return { command, args, stdinFile: options.promptFile };
   }
 
   args.push("-");
-  return { command, args, stdinText: options.prompt };
+  return { command, args, stdinText: prependSystemPrompt(options.prompt, options.systemPrompt) };
 }
 
 function buildInteractiveCodex(options: BuildOptions, env: Env): BuiltCommand {
@@ -1090,6 +1172,10 @@ export function supportsAllowNone(name: AgentName): boolean {
   return toolFreeAgents.includes(name);
 }
 
+export function supportsAllowMcp(name: AgentName): boolean {
+  return mcpOnlyAgents.includes(name);
+}
+
 export function supportsOutputSchema(name: AgentName): boolean {
   return outputSchemaAgents.includes(name);
 }
@@ -1134,9 +1220,14 @@ export function assertClaudeToolFreeVersion(env: Env = process.env): void {
   }
 }
 
+function formatList(items: readonly string[]): string {
+  if (items.length <= 2) return items.join(" and ");
+  return `${items.slice(0, -1).join(", ")}, and ${items.at(-1)}`;
+}
+
 function validateToolFreeOptions(name: AgentName, options: BuildOptions): void {
   if (options.allow === "none" && !supportsAllowNone(name)) {
-    throw new Error(`--allow none is supported only by ${toolFreeAgents.join(" and ")}`);
+    throw new Error(`--allow none is supported only by ${formatList(toolFreeAgents)}`);
   }
   if (options.allow === "none" && options.profile !== undefined) {
     throw new Error("--allow none cannot be used with --profile; it skips the Codex user config that defines profiles");
@@ -1147,10 +1238,36 @@ function validateToolFreeOptions(name: AgentName, options: BuildOptions): void {
   ) {
     throw new Error("--allow none cannot be used with --session");
   }
-  if ((options.outputSchemaFile !== undefined || options.outputSchemaJson !== undefined) && !supportsOutputSchema(name)) {
-    throw new Error(`--output-schema is supported only by ${outputSchemaAgents.join(" and ")}`);
+  const hasMcp = options.mcpConfigFile !== undefined || options.mcpConfig !== undefined;
+  if (options.allow === "mcp" && !supportsAllowMcp(name)) {
+    throw new Error(`--allow mcp is supported only by ${formatList(mcpOnlyAgents)}`);
   }
-  if (name === "codex" && options.outputSchemaFile !== undefined && options.outputSchemaJson === undefined) {
+  if (options.allow === "mcp" && !hasMcp) {
+    throw new Error("--allow mcp requires --mcp-config");
+  }
+  if (hasMcp && options.allow !== "mcp") {
+    throw new Error("--mcp-config requires --allow mcp");
+  }
+  if (options.allow === "mcp" && options.profile !== undefined) {
+    throw new Error("--allow mcp cannot be used with --profile; it uses an isolated Codex config");
+  }
+  if (
+    options.allow === "mcp" &&
+    (options.sessionMode !== undefined || options.sessionAlias !== undefined || options.sessionId !== undefined)
+  ) {
+    throw new Error("--allow mcp cannot be used with --session");
+  }
+  if (options.allow === "mcp" && options.mcpConfigFile !== undefined && options.mcpConfig === undefined) {
+    readMcpConfig(options.mcpConfigFile);
+  }
+  if ((options.outputSchemaFile !== undefined || options.outputSchemaJson !== undefined) && !supportsOutputSchema(name)) {
+    throw new Error(`--output-schema is supported only by ${formatList(outputSchemaAgents)}`);
+  }
+  if (
+    (name === "codex" || name === "antigravity") &&
+    options.outputSchemaFile !== undefined &&
+    options.outputSchemaJson === undefined
+  ) {
     readOutputSchema(options.outputSchemaFile);
   }
 }
@@ -1175,6 +1292,9 @@ export function buildInteractiveAgentCommand(
   validateProfileAgent(name, options.profile);
   if (options.allow === "none") {
     throw new Error("--allow none cannot be used with --tmux");
+  }
+  if (options.allow === "mcp" || options.mcpConfigFile !== undefined || options.mcpConfig !== undefined) {
+    throw new Error("--allow mcp cannot be used with --tmux");
   }
   if (options.outputSchemaFile !== undefined || options.outputSchemaJson !== undefined) {
     throw new Error("--output-schema cannot be used with --tmux");

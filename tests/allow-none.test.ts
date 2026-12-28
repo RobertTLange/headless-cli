@@ -182,7 +182,7 @@ test("passes the output schema inline to claude and as a file to codex", () => {
 
   assert.throws(
     () => buildAgentCommand("gemini", { prompt: "hello", outputSchemaFile: path }, {}),
-    /--output-schema is supported only by claude and codex/,
+    /--output-schema is supported only by claude, codex, and antigravity/,
   );
   assert.throws(
     () => buildInteractiveAgentCommand("claude", { prompt: "hello", outputSchemaFile: path }, {}),
@@ -328,7 +328,7 @@ test("headless config cannot make a role tool-free", () => {
 
 test("CLI rejects output schemas outside local one-shot claude and codex runs", async () => {
   const path = schemaFile("scope.json", JSON.stringify(schema));
-  const scope = /--output-schema can only be used with one-shot claude or codex runs/;
+  const scope = /--output-schema can only be used with one-shot claude, codex, or antigravity runs/;
   const cases: Array<[string[], RegExp]> = [
     [["pi", "--output-schema", path, "--prompt", "hello", "--print-command"], scope],
     [["claude", "--output-schema", path, "--tmux", "--prompt", "hello", "--print-command"], scope],

@@ -251,6 +251,9 @@ function parseConfigAllow(value: string, lineNumber: number): AllowMode {
   if (value === "none") {
     throw new Error(`headless config allow at line ${lineNumber} cannot be none: roles need tools; pass --allow none per run`);
   }
+  if (value === "mcp") {
+    throw new Error(`headless config allow at line ${lineNumber} cannot be mcp: pass --allow mcp --mcp-config per run`);
+  }
   throw new Error(`unsupported headless config allow at line ${lineNumber}: ${value}`);
 }
 

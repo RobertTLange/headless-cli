@@ -1,0 +1,575 @@
+import {
+  chmodSync,
+  closeSync,
+  constants,
+  existsSync,
+  fstatSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+
+import { quoteArg } from "./shell.js";
+import type { AgentName, Env } from "./types.js";
+
+export const MAX_MCP_CONFIG_BYTES = 100 * 1024;
+export const DEFAULT_MCP_TOOL_TIMEOUT_SEC = 1560;
+export const DEFAULT_MCP_STARTUP_TIMEOUT_SEC = 60;
+
+const SERVER_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const TOOL_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+export interface McpServerConfig {
+  command: string;
+  args: string[];
+  env?: Record<string, string>;
+  allowedTools?: string[];
+  deniedTools?: string[];
+  toolTimeoutSec?: number;
+  startupTimeoutSec?: number;
+}
+
+export interface McpConfig {
+  mcpServers: Record<string, McpServerConfig>;
+}
+
+export interface McpRuntimePatch {
+  claudeMcpConfigFile?: string;
+  antigravitySettingsFile?: string;
+}
+
+export interface PreparedMcpRuntime {
+  patch: McpRuntimePatch;
+  commandEnv: Env;
+  cleanup(): void;
+}
+
+export class McpConfigError extends Error {
+  constructor(
+    readonly safeMessage: string,
+    path?: string,
+  ) {
+    super(path ? `${safeMessage}: ${path}` : safeMessage);
+    this.name = "McpConfigError";
+  }
+}
+
+const ANTIGRAVITY_DENIED_RULES = [
+  "command(*)",
+  "run_command(*)",
+  "write_file(*)",
+  "write_to_file(*)",
+  "edit_file(*)",
+  "replace_file_content(*)",
+  "multi_replace_file_content(*)",
+  "sed_file(*)",
+  "notebook_edit(*)",
+  "notebook_execution(*)",
+  "search_web(*)",
+  "read_url_content(*)",
+  "invoke_subagent(*)",
+  "define_subagent(*)",
+  "manage_subagents(*)",
+  "run_workflow(*)",
+  "swarm(*)",
+  "schedule(*)",
+  "generate_image(*)",
+  "delete_knowledge(*)",
+  "open_browser_url(*)",
+  "read_browser_page(*)",
+  "execute_browser_javascript(*)",
+  "browser_subagent(*)",
+  "browser_click_element(*)",
+  "browser_input(*)",
+  "browser_get_dom(*)",
+  "browser_get_network_request(*)",
+  "browser_list_network_requests(*)",
+];
+
+function readBoundedRegularFile(path: string, maxBytes: number): string {
+  const openFlags = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0);
+  let fd: number;
+  try {
+    fd = openSync(path, openFlags);
+  } catch {
+    throw new McpConfigError("--mcp-config file cannot be read", path);
+  }
+  try {
+    const stats = fstatSync(fd);
+    if (!stats.isFile()) {
+      throw new McpConfigError("--mcp-config file must be a regular file", path);
+    }
+    if (stats.size > maxBytes) {
+      throw new McpConfigError(`--mcp-config file exceeds ${maxBytes}-byte limit`, path);
+    }
+    const chunks: Buffer[] = [];
+    const scratch = Buffer.allocUnsafe(Math.min(16 * 1024, maxBytes + 1));
+    let total = 0;
+    while (true) {
+      let bytesRead: number;
+      try {
+        bytesRead = readSync(fd, scratch, 0, Math.min(scratch.length, maxBytes + 1 - total), null);
+      } catch {
+        throw new McpConfigError("--mcp-config file cannot be read", path);
+      }
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > maxBytes) {
+        throw new McpConfigError(`--mcp-config file exceeds ${maxBytes}-byte limit`, path);
+      }
+      chunks.push(Buffer.from(scratch.subarray(0, bytesRead)));
+    }
+    return Buffer.concat(chunks, total).toString("utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function parseToolList(value: unknown, field: string, serverName: string, path: string): string[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) {
+    throw new McpConfigError(`--mcp-config server "${serverName}" ${field} must be a string array`, path);
+  }
+  const tools: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string" || !TOOL_NAME_PATTERN.test(item)) {
+      throw new McpConfigError(`--mcp-config server "${serverName}" has invalid tool name in ${field}`, path);
+    }
+    tools.push(item);
+  }
+  return tools;
+}
+
+function parsePositiveInt(value: unknown, field: string, serverName: string, path: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isInteger(value) || value <= 0) {
+    throw new McpConfigError(`--mcp-config server "${serverName}" ${field} must be a positive integer`, path);
+  }
+  return value;
+}
+
+export function readMcpConfig(path: string): McpConfig {
+  const text = readBoundedRegularFile(path, MAX_MCP_CONFIG_BYTES);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new McpConfigError("--mcp-config file is not valid JSON", path);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new McpConfigError("--mcp-config file must hold a JSON object", path);
+  }
+  const rawServers = (parsed as Record<string, unknown>).mcpServers;
+  if (!rawServers || typeof rawServers !== "object" || Array.isArray(rawServers)) {
+    throw new McpConfigError("--mcp-config file must define an mcpServers object", path);
+  }
+  const entries = Object.entries(rawServers as Record<string, unknown>);
+  if (entries.length === 0) {
+    throw new McpConfigError("--mcp-config must define at least one MCP server", path);
+  }
+
+  const mcpServers: Record<string, McpServerConfig> = {};
+  for (const [name, raw] of entries) {
+    if (!SERVER_NAME_PATTERN.test(name)) {
+      throw new McpConfigError(`--mcp-config has invalid server name: ${name}`, path);
+    }
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new McpConfigError(`--mcp-config server "${name}" must be an object`, path);
+    }
+    const spec = raw as Record<string, unknown>;
+    if (typeof spec.command !== "string" || !spec.command.trim()) {
+      throw new McpConfigError(`--mcp-config server "${name}" must specify a non-empty command`, path);
+    }
+    let args: string[] = [];
+    if (spec.args !== undefined) {
+      if (!Array.isArray(spec.args) || spec.args.some((item) => typeof item !== "string")) {
+        throw new McpConfigError(`--mcp-config server "${name}" args must be a string array`, path);
+      }
+      args = [...spec.args];
+    }
+    let serverEnv: Record<string, string> | undefined;
+    if (spec.env !== undefined) {
+      if (!spec.env || typeof spec.env !== "object" || Array.isArray(spec.env)) {
+        throw new McpConfigError(`--mcp-config server "${name}" env must be a string map`, path);
+      }
+      serverEnv = {};
+      for (const [key, val] of Object.entries(spec.env as Record<string, unknown>)) {
+        if (typeof val !== "string") {
+          throw new McpConfigError(`--mcp-config server "${name}" env.${key} must be a string`, path);
+        }
+        serverEnv[key] = val;
+      }
+    }
+    const allowedTools = parseToolList(spec.allowedTools, "allowedTools", name, path);
+    const deniedTools = parseToolList(spec.deniedTools, "deniedTools", name, path);
+    const toolTimeoutSec = parsePositiveInt(spec.toolTimeoutSec, "toolTimeoutSec", name, path);
+    const startupTimeoutSec = parsePositiveInt(spec.startupTimeoutSec, "startupTimeoutSec", name, path);
+
+    mcpServers[name] = {
+      command: spec.command,
+      args,
+      ...(serverEnv ? { env: serverEnv } : {}),
+      ...(allowedTools !== undefined ? { allowedTools } : {}),
+      ...(deniedTools !== undefined ? { deniedTools } : {}),
+      ...(toolTimeoutSec !== undefined ? { toolTimeoutSec } : {}),
+      ...(startupTimeoutSec !== undefined ? { startupTimeoutSec } : {}),
+    };
+  }
+  return { mcpServers };
+}
+
+export function claudeMcpAllowedTools(config: McpConfig): string[] {
+  const allowed: string[] = [];
+  for (const [name, spec] of Object.entries(config.mcpServers)) {
+    if (spec.allowedTools && spec.allowedTools.length > 0) {
+      for (const tool of spec.allowedTools) {
+        allowed.push(`mcp__${name}__${tool}`);
+      }
+    } else {
+      allowed.push(`mcp__${name}`);
+    }
+  }
+  return allowed;
+}
+
+export function claudeMcpDeniedTools(config: McpConfig): string[] {
+  const denied: string[] = [];
+  for (const [name, spec] of Object.entries(config.mcpServers)) {
+    for (const tool of spec.deniedTools ?? []) {
+      denied.push(`mcp__${name}__${tool}`);
+    }
+  }
+  return denied;
+}
+
+function sanitizedStdioServers(config: McpConfig): Record<string, { command: string; args: string[]; env?: Record<string, string> }> {
+  return Object.fromEntries(
+    Object.entries(config.mcpServers).map(([name, spec]) => [
+      name,
+      {
+        command: spec.command,
+        args: spec.args,
+        ...(spec.env ? { env: spec.env } : {}),
+      },
+    ]),
+  );
+}
+
+function tomlString(value: string): string {
+  return JSON.stringify(value);
+}
+
+function tomlKey(name: string): string {
+  return /^[A-Za-z0-9_-]+$/.test(name) ? name : tomlString(name);
+}
+
+export function renderCodexMcpConfigToml(config: McpConfig): string {
+  const lines = [
+    'approval_policy = "never"',
+    'web_search = "disabled"',
+    "project_doc_max_bytes = 0",
+    "",
+  ];
+  for (const [name, spec] of Object.entries(config.mcpServers)) {
+    const key = tomlKey(name);
+    lines.push(`[mcp_servers.${key}]`);
+    lines.push(`command = ${tomlString(spec.command)}`);
+    lines.push(`args = [${spec.args.map(tomlString).join(", ")}]`);
+    lines.push("enabled = true");
+    lines.push("required = true");
+    lines.push('default_tools_approval_mode = "approve"');
+    lines.push(`startup_timeout_sec = ${spec.startupTimeoutSec ?? DEFAULT_MCP_STARTUP_TIMEOUT_SEC}`);
+    lines.push(`tool_timeout_sec = ${spec.toolTimeoutSec ?? DEFAULT_MCP_TOOL_TIMEOUT_SEC}`);
+    if (spec.allowedTools && spec.allowedTools.length > 0) {
+      lines.push(`enabled_tools = [${spec.allowedTools.map(tomlString).join(", ")}]`);
+    }
+    if (spec.deniedTools && spec.deniedTools.length > 0) {
+      lines.push(`disabled_tools = [${spec.deniedTools.map(tomlString).join(", ")}]`);
+    }
+    if (spec.env && Object.keys(spec.env).length > 0) {
+      lines.push("");
+      lines.push(`[mcp_servers.${key}.env]`);
+      for (const [envKey, envVal] of Object.entries(spec.env)) {
+        lines.push(`${tomlKey(envKey)} = ${tomlString(envVal)}`);
+      }
+    }
+    lines.push("");
+  }
+  return lines.join("\n");
+}
+
+function renderAntigravityGuardScript(config: McpConfig, mcpDirReal: string): string {
+  const policy = Object.fromEntries(
+    Object.entries(config.mcpServers).map(([name, spec]) => [
+      name,
+      {
+        allowed: spec.allowedTools ?? null,
+        denied: spec.deniedTools ?? [],
+      },
+    ]),
+  );
+  return `#!/usr/bin/env node
+import { realpathSync } from "node:fs";
+import { resolve, sep } from "node:path";
+
+const POLICY = ${JSON.stringify(policy)};
+const MCP_DIR = ${JSON.stringify(mcpDirReal)};
+
+let input = "";
+for await (const chunk of process.stdin) input += chunk;
+
+let payload = {};
+try {
+  payload = JSON.parse(input || "{}");
+} catch {
+  console.log(JSON.stringify({ decision: "deny", reason: "Malformed PreToolUse payload" }));
+  process.exit(0);
+}
+
+const toolCall = payload.toolCall || {};
+const name = typeof toolCall.name === "string" ? toolCall.name : "";
+const args = toolCall.args && typeof toolCall.args === "object" ? toolCall.args : {};
+
+if (name === "finish") {
+  console.log(JSON.stringify({ decision: "allow" }));
+  process.exit(0);
+}
+
+if (name === "call_mcp_tool") {
+  const server = typeof args.ServerName === "string" ? args.ServerName : "";
+  const tool = typeof args.ToolName === "string" ? args.ToolName : "";
+  const rule = Object.hasOwn(POLICY, server) ? POLICY[server] : null;
+  if (
+    rule &&
+    tool &&
+    !rule.denied.includes(tool) &&
+    (rule.allowed === null || rule.allowed.includes(tool))
+  ) {
+    console.log(JSON.stringify({ decision: "allow" }));
+    process.exit(0);
+  }
+  console.log(JSON.stringify({ decision: "deny", reason: "MCP tool not allowed: " + server + "/" + tool }));
+  process.exit(0);
+}
+
+if (name === "read_file" || name === "view_file") {
+  const candidate = typeof args.Path === "string" ? args.Path : (typeof args.AbsolutePath === "string" ? args.AbsolutePath : "");
+  if (candidate) {
+    try {
+      const real = realpathSync(resolve(candidate));
+      for (const server of Object.keys(POLICY)) {
+        const serverDir = MCP_DIR + sep + server;
+        if (real === serverDir || real.startsWith(serverDir + sep)) {
+          console.log(JSON.stringify({ decision: "allow" }));
+          process.exit(0);
+        }
+      }
+    } catch {
+      // Unreadable or non-existent path stays denied.
+    }
+  }
+}
+
+console.log(JSON.stringify({ decision: "deny", reason: "Blocked by headless --allow mcp: " + name }));
+`;
+}
+
+function buildAntigravitySettings(config: McpConfig, mcpDirReal: string): Record<string, unknown> {
+  const allow: string[] = [];
+  const deny: string[] = [...ANTIGRAVITY_DENIED_RULES];
+  for (const [name, spec] of Object.entries(config.mcpServers)) {
+    allow.push(`read_file(${mcpDirReal}/${name}/**)`);
+    if (spec.allowedTools && spec.allowedTools.length > 0) {
+      for (const tool of spec.allowedTools) {
+        allow.push(`mcp(${name}/${tool})`);
+      }
+    } else {
+      allow.push(`mcp(${name}/*)`);
+    }
+    for (const tool of spec.deniedTools ?? []) {
+      deny.push(`mcp(${name}/${tool})`);
+    }
+  }
+  return { permissions: { allow, deny } };
+}
+
+function nonEmptyPath(value: string | undefined): string | undefined {
+  return value?.trim() ? value : undefined;
+}
+
+function linkSelectedChildren(source: string, target: string, excluded: Set<string>): void {
+  mkdirSync(target, { recursive: true, mode: 0o700 });
+  if (!existsSync(source)) return;
+  for (const entry of readdirSync(source)) {
+    if (excluded.has(entry)) continue;
+    symlinkSync(join(source, entry), join(target, entry));
+  }
+}
+
+export function prepareMcpRuntime(
+  agent: AgentName,
+  config: McpConfig,
+  env: Env,
+  cwd?: string,
+): PreparedMcpRuntime {
+  const root = mkdtempSync(join(tmpdir(), `headless-mcp-${agent}-`));
+  const cleanup = (): void => {
+    try {
+      rmSync(root, { recursive: true, force: true });
+    } catch {
+      // Cleanup failure must not mask the agent's result.
+    }
+  };
+
+  try {
+    if (agent === "claude") {
+      const mcpFile = join(root, "mcp.json");
+      writeFileSync(mcpFile, `${JSON.stringify({ mcpServers: sanitizedStdioServers(config) }, null, 2)}\n`, {
+        mode: 0o600,
+      });
+      const maxToolSec = Math.max(
+        ...Object.values(config.mcpServers).map((spec) => spec.toolTimeoutSec ?? DEFAULT_MCP_TOOL_TIMEOUT_SEC),
+      );
+      const maxStartupSec = Math.max(
+        ...Object.values(config.mcpServers).map((spec) => spec.startupTimeoutSec ?? DEFAULT_MCP_STARTUP_TIMEOUT_SEC),
+      );
+      return {
+        patch: { claudeMcpConfigFile: mcpFile },
+        commandEnv: {
+          MCP_TOOL_TIMEOUT: String(maxToolSec * 1000),
+          MCP_TIMEOUT: String(maxStartupSec * 1000),
+        },
+        cleanup,
+      };
+    }
+
+    if (agent === "codex") {
+      const codexHome = join(root, "codex-home");
+      mkdirSync(codexHome, { recursive: true, mode: 0o700 });
+      const baseDir = cwd ?? process.cwd();
+      const realCodexHome = nonEmptyPath(env.CODEX_HOME)
+        ? resolve(baseDir, env.CODEX_HOME!)
+        : env.HOME
+          ? resolve(baseDir, env.HOME, ".codex")
+          : undefined;
+      if (realCodexHome && existsSync(realCodexHome)) {
+        for (const authFile of ["auth.json", "credentials.json"]) {
+          const src = join(realCodexHome, authFile);
+          if (existsSync(src)) {
+            symlinkSync(src, join(codexHome, authFile));
+          }
+        }
+      }
+      writeFileSync(join(codexHome, "config.toml"), renderCodexMcpConfigToml(config), { mode: 0o600 });
+      return {
+        patch: {},
+        commandEnv: { CODEX_HOME: codexHome },
+        cleanup,
+      };
+    }
+
+    if (agent === "antigravity") {
+      const baseDir = cwd ?? process.cwd();
+      const configuredAppDir = nonEmptyPath(env.ANTIGRAVITY_HOME) ?? nonEmptyPath(env.AGY_HOME);
+      const realHome = env.HOME ? resolve(baseDir, env.HOME) : undefined;
+      const realAppDir = configuredAppDir
+        ? resolve(baseDir, configuredAppDir)
+        : realHome
+          ? join(realHome, ".gemini", "antigravity-cli")
+          : undefined;
+
+      const overlayHome = join(root, "home");
+      const overlayGemini = join(overlayHome, ".gemini");
+      const overlayConfig = join(overlayGemini, "config");
+      const overlayAppDir = configuredAppDir
+        ? join(root, "antigravity-profile")
+        : join(overlayGemini, "antigravity-cli");
+      const overlayMcpDir = join(overlayAppDir, "mcp");
+
+      mkdirSync(overlayConfig, { recursive: true, mode: 0o700 });
+      mkdirSync(overlayAppDir, { recursive: true, mode: 0o700 });
+      if (realAppDir && existsSync(realAppDir)) {
+        // Link only auth/runtime state; keep personal conversations, history, settings, and MCPs out.
+        linkSelectedChildren(
+          realAppDir,
+          overlayAppDir,
+          new Set([
+            "settings.json",
+            "mcp",
+            "hooks.json",
+            "brain",
+            "cache",
+            "conversations",
+            "conversation_summaries.db",
+            "history.jsonl",
+            "annotations",
+            "implicit",
+            "log",
+            "crashes",
+          ]),
+        );
+      }
+      for (const ephemeralDir of ["brain", "cache"]) {
+        mkdirSync(join(overlayAppDir, ephemeralDir), { recursive: true, mode: 0o700 });
+      }
+      mkdirSync(overlayMcpDir, { recursive: true, mode: 0o700 });
+      const mcpDirReal = realpathSync(overlayMcpDir);
+
+      writeFileSync(
+        join(overlayConfig, "mcp_config.json"),
+        `${JSON.stringify({ mcpServers: sanitizedStdioServers(config) }, null, 2)}\n`,
+        { mode: 0o600 },
+      );
+
+      const guardScript = join(root, "mcp-guard.mjs");
+      writeFileSync(guardScript, renderAntigravityGuardScript(config, mcpDirReal), { mode: 0o700 });
+      chmodSync(guardScript, 0o700);
+      const hooks = {
+        "headless-mcp-only": {
+          PreToolUse: [
+            {
+              matcher: ".*",
+              hooks: [
+                {
+                  type: "command",
+                  command: `${quoteArg(process.execPath)} ${quoteArg(guardScript)}`,
+                  timeout: 10,
+                },
+              ],
+            },
+          ],
+        },
+      };
+      writeFileSync(join(overlayConfig, "hooks.json"), `${JSON.stringify(hooks, null, 2)}\n`, { mode: 0o600 });
+
+      const settings = buildAntigravitySettings(config, mcpDirReal);
+      const settingsJson = `${JSON.stringify(settings, null, 2)}\n`;
+      const settingsPath = join(root, "settings.json");
+      writeFileSync(settingsPath, settingsJson, { mode: 0o600 });
+      writeFileSync(join(overlayAppDir, "settings.json"), settingsJson, { mode: 0o600 });
+
+      return {
+        patch: { antigravitySettingsFile: settingsPath },
+        commandEnv: {
+          HOME: overlayHome,
+          ...(env.ANTIGRAVITY_HOME !== undefined ? { ANTIGRAVITY_HOME: overlayAppDir } : {}),
+          ...(env.AGY_HOME !== undefined ? { AGY_HOME: overlayAppDir } : {}),
+        },
+        cleanup,
+      };
+    }
+
+    throw new McpConfigError(`--allow mcp is not supported by ${agent}`);
+  } catch (error) {
+    cleanup();
+    throw error;
+  }
+}

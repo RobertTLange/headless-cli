@@ -42,11 +42,13 @@ import {
   listAgents,
   OutputSchemaError,
   readOutputSchema,
+  supportsAllowMcp,
   supportsAllowNone,
   supportsOutputSchema,
   waitTierForAgent,
 } from "./agents.js";
 import { prepareAntigravityUsageCapture, type AntigravityUsageCapture } from "./antigravity-usage.js";
+import { McpConfigError, prepareMcpRuntime, readMcpConfig, type McpConfig, type PreparedMcpRuntime } from "./mcp.js";
 import { BillingError, prepareBillingAttempt, prepareBillingPreview, resolveBillingMode } from "./billing.js";
 import { runWithBilling, type BillingExecutionAttempt, type BillingRunResult } from "./billing-run.js";
 import { resolveCapacityRetries, waitForCapacityRetry } from "./capacity-retry.js";
@@ -219,6 +221,9 @@ interface ParsedArgs {
   fast?: boolean;
   reasoningEffort?: ReasoningEffort;
   allow?: AllowMode;
+  mcpConfig?: string;
+  systemPromptFile?: string;
+  maxTurns?: number;
   outputSchema?: string;
   acpAgent?: string;
   acpCommand?: string;
@@ -329,8 +334,11 @@ function usage(): string {
     "  --no-fast             Disable ambient Fast mode for Codex or Claude.",
     "  --reasoning-effort, --effort <level> Reasoning effort: none, minimal, low, medium, high, xhigh, max, or ultra.",
     "  --billing <auto|subscription|api> Subscription first (default); Claude API uses Bedrock.",
-    "  --allow <mode>        Permission mode: none (no tools; claude and codex one-shot runs), read-only, or yolo.",
-    "  --output-schema <path> JSON Schema file for the final message (claude and codex one-shot runs).",
+    "  --allow <mode>        Permission mode: none (no tools; claude/codex), mcp (strict MCP only; claude/codex/antigravity), read-only, or yolo.",
+    "  --mcp-config <path>   MCP server JSON config for --allow mcp (claude, codex, and antigravity one-shot runs).",
+    "  --system-prompt-file <path> System instructions file (native --system-prompt on Claude, prepended elsewhere).",
+    "  --max-turns <n>       Maximum agent turns (native --max-turns on Claude).",
+    "  --output-schema <path> JSON Schema file for the final message (claude, codex, and antigravity one-shot runs).",
     "  --acp-agent <id>      With acp, resolve an ACP server from the registry by id or name.",
     "  --acp-command <cmd>   With acp, run a custom ACP server command, e.g. 'atlas alta agent run'.",
     "  --acp-registry <url>  With --acp-agent, use a custom ACP registry URL.",
@@ -522,6 +530,15 @@ function parseArgs(argv: string[]): ParsedArgs {
         break;
       case "--allow":
         parsed.allow = parseAllowMode(takeValue(args, arg));
+        break;
+      case "--mcp-config":
+        parsed.mcpConfig = takeValue(args, arg);
+        break;
+      case "--system-prompt-file":
+        parsed.systemPromptFile = takeValue(args, arg);
+        break;
+      case "--max-turns":
+        parsed.maxTurns = parsePositiveIntFlag(takeValue(args, arg), "--max-turns");
         break;
       case "--output-schema":
         parsed.outputSchema = takeValue(args, arg);
@@ -759,10 +776,21 @@ function takeValue(args: string[], flag: string | undefined): string {
 }
 
 function parseAllowMode(value: string): AllowMode {
-  if (value === "none" || value === "read-only" || value === "yolo") {
+  if (value === "none" || value === "mcp" || value === "read-only" || value === "yolo") {
     return value;
   }
   throw new CliError(`unsupported allow mode: ${value}`);
+}
+
+function parsePositiveIntFlag(value: string, flag: string): number {
+  if (!/^[1-9]\d*$/.test(value)) {
+    throw new CliError(`${flag} must be a positive integer`);
+  }
+  const parsed = Number.parseInt(value, 10);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    throw new CliError(`${flag} must be a positive integer`);
+  }
+  return parsed;
 }
 
 function parseRole(value: string): Role {
@@ -829,6 +857,9 @@ function requestsSdkOutput(argv: string[]): boolean {
     "--reasoning-effort",
     "--effort",
     "--allow",
+    "--mcp-config",
+    "--system-prompt-file",
+    "--max-turns",
     "--output-schema",
     "--acp-agent",
     "--acp-command",
@@ -1559,25 +1590,7 @@ async function prepareSessionPlan(
   return plan;
 }
 
-function applySessionPlan(commandOptions: {
-  prompt: string;
-  promptFile?: string;
-  workDir?: string;
-  model?: string;
-  profile?: string;
-  allow?: AllowMode;
-  outputSchemaFile?: string;
-  outputSchemaJson?: string;
-  fast?: boolean;
-  reasoningEffort?: ReasoningEffort;
-  opencodeVersion?: OpencodeMajorVersion;
-  opencodeVersionInfo?: OpencodeVersionInfo;
-  timeoutSeconds?: number;
-}, plan: SessionPlan | undefined): typeof commandOptions & {
-  sessionAlias?: string;
-  sessionId?: string;
-  sessionMode?: "new" | "resume";
-} {
+function applySessionPlan(commandOptions: BuildOptions, plan: SessionPlan | undefined): BuildOptions {
   if (!plan) {
     return commandOptions;
   }
@@ -3349,6 +3362,12 @@ function validateCronCliOptions(parsed: ParsedArgs): void {
   if (parsed.outputSchema !== undefined) {
     throw new CliError(outputSchemaScopeMessage);
   }
+  if (parsed.allow === "mcp" || parsed.mcpConfig !== undefined) {
+    throw new CliError(allowMcpScopeMessage);
+  }
+  if (parsed.systemPromptFile !== undefined || parsed.maxTurns !== undefined) {
+    throw new CliError("--system-prompt-file and --max-turns cannot be scheduled");
+  }
   if (parsed.tmux) {
     throw new CliError("--tmux cannot be scheduled");
   }
@@ -3416,7 +3435,8 @@ function validateCronCliOptions(parsed: ParsedArgs): void {
   }
 }
 
-const outputSchemaScopeMessage = "--output-schema can only be used with one-shot claude or codex runs";
+const outputSchemaScopeMessage = "--output-schema can only be used with one-shot claude, codex, or antigravity runs";
+const allowMcpScopeMessage = "--allow mcp and --mcp-config can only be used with one-shot claude, codex, or antigravity runs";
 
 // `--allow none` is a plain question-and-answer call: nothing to coordinate, attach to, persist, or run in a stale container image.
 function validateAllowNone(parsed: ParsedArgs, allow: AllowMode | undefined, profile: string | undefined): void {
@@ -3442,6 +3462,69 @@ function validateAllowNone(parsed: ParsedArgs, allow: AllowMode | undefined, pro
   if (profile !== undefined) {
     throw new CliError("--allow none cannot be used with --profile; it skips the Codex user config that defines profiles");
   }
+}
+
+function resolveMcpConfig(
+  parsed: ParsedArgs,
+  allow: AllowMode | undefined,
+  profile: string | undefined,
+): { file: string; config: McpConfig } | undefined {
+  const hasMcp = parsed.mcpConfig !== undefined;
+  if (allow !== "mcp" && !hasMcp) {
+    return undefined;
+  }
+  if (allow === "mcp" && !hasMcp) {
+    throw new CliError("--allow mcp requires --mcp-config");
+  }
+  if (hasMcp && allow !== "mcp") {
+    throw new CliError("--mcp-config requires --allow mcp");
+  }
+  const agent = parsed.agent;
+  if (!agent || !supportsAllowMcp(agent)) {
+    throw new CliError("--allow mcp is supported only by claude, codex, and antigravity");
+  }
+  if (parsed.tmux) {
+    throw new CliError("--allow mcp cannot be used with --tmux");
+  }
+  if (parsed.docker || parsed.modal) {
+    throw new CliError("--allow mcp cannot be used with --docker or --modal");
+  }
+  if (parsed.sessionAlias !== undefined) {
+    throw new CliError("--allow mcp cannot be used with --session");
+  }
+  if (parsed.role !== undefined || parsed.runId !== undefined) {
+    throw new CliError("--allow mcp cannot be used with --role or --run; run nodes need tools to report status");
+  }
+  if (profile !== undefined) {
+    throw new CliError("--allow mcp cannot be used with --profile; it uses an isolated Codex config");
+  }
+  const file = resolve(parsed.mcpConfig!);
+  try {
+    return { file, config: readMcpConfig(file) };
+  } catch (error) {
+    if (error instanceof McpConfigError) {
+      throw new CliError(error.message, error.safeMessage);
+    }
+    throw toCliError(error);
+  }
+}
+
+function resolveSystemPrompt(parsed: ParsedArgs): string | undefined {
+  if (parsed.systemPromptFile === undefined) return undefined;
+  const file = resolve(parsed.systemPromptFile);
+  let stats;
+  try {
+    stats = statSync(file);
+  } catch {
+    throw new CliError(`--system-prompt-file cannot be read: ${file}`, "--system-prompt-file cannot be read");
+  }
+  if (!stats.isFile()) {
+    throw new CliError(`--system-prompt-file must be a regular file: ${file}`, "--system-prompt-file must be a regular file");
+  }
+  if (stats.size > 100 * 1024) {
+    throw new CliError(`--system-prompt-file exceeds 102400-byte limit: ${file}`, "--system-prompt-file exceeds 102400-byte limit");
+  }
+  return readFileSync(file, "utf8");
 }
 
 // The schema file lives on this machine, so it is limited to local one-shot runs of agents with native support.
@@ -3888,12 +3971,18 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
     ) {
       throw new CliError(outputSchemaScopeMessage);
     }
-    // These commands never apply --allow; dropping `none` silently would hand the prompt to an agent with tools.
+    // These commands never apply --allow; dropping `none` or `mcp` silently would hand the prompt to an agent with tools.
     if (
       parsed.allow === "none" &&
       (parsed.attach || parsed.rename || parsed.send || parsed.check || parsed.list || parsed.showConfig || parsed.dockerCommand || parsed.runCommand)
     ) {
       throw new CliError("--allow none can only be used with one-shot claude or codex runs");
+    }
+    if (
+      (parsed.allow === "mcp" || parsed.mcpConfig !== undefined) &&
+      (parsed.attach || parsed.rename || parsed.send || parsed.check || parsed.list || parsed.showConfig || parsed.dockerCommand || parsed.runCommand)
+    ) {
+      throw new CliError(allowMcpScopeMessage);
     }
     if (parsed.runCommand) {
       if (parsed.sdkFormat && parsed.runCommand !== "list" && parsed.runCommand !== "view") {
@@ -4452,12 +4541,20 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
         ? readStoredSession(env, parsed.agent, parsed.sessionAlias)?.profile
         : undefined
     );
-    const prompt = await resolvePrompt(parsed, deps, { forceText: parsed.tmux || parsed.role !== undefined || parsed.runId !== undefined });
+    const systemPrompt = resolveSystemPrompt(parsed);
+    const prompt = await resolvePrompt(parsed, deps, {
+      forceText:
+        parsed.tmux ||
+        parsed.role !== undefined ||
+        parsed.runId !== undefined ||
+        (systemPrompt !== undefined && parsed.agent !== "claude"),
+    });
     const allow = configuredDefaults.allow ?? roleDefaultAllow(parsed.role);
     if (parsed.runId && parsed.role === "orchestrator" && allow === "read-only") {
       throw new CliError("--role orchestrator with --run cannot use --allow read-only; it must be able to launch child nodes and update run state");
     }
     validateAllowNone(parsed, allow, profile);
+    const mcpConfig = resolveMcpConfig(parsed, allow, profile);
     const outputSchema = resolveOutputSchema(parsed);
     const team = parsed.teamSpecs.length > 0 ? expandTeamSpecs(parsed.agent, parsed.teamSpecs) : [];
     if (parsed.runId && parsed.role && coordination === "session" && team.some((teamNode) => teamNode.agent === "sakana")) {
@@ -4880,9 +4977,13 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
       : sessionPlan;
     const nativeOptions = applySessionPlan({
       prompt: composedPrompt,
-      promptFile: parsed.role || parsed.runId ? undefined : prompt.promptFile,
+      promptFile: parsed.role || parsed.runId || (systemPrompt !== undefined && parsed.agent !== "claude") ? undefined : prompt.promptFile,
       workDir: cwd ?? process.cwd(), model: configuredDefaults.model, profile: effectiveProfile,
       allow,
+      mcpConfigFile: mcpConfig?.file,
+      mcpConfig: mcpConfig?.config,
+      systemPrompt,
+      maxTurns: parsed.maxTurns,
       outputSchemaFile: outputSchema?.file,
       outputSchemaJson: outputSchema?.json,
       fast, reasoningEffort: configuredDefaults.reasoningEffort,
@@ -4890,8 +4991,14 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
       opencodeVersionInfo,
       timeoutSeconds: parsed.modal ? modalTimeoutSeconds : commandTimeoutSeconds,
     }, commandSessionPlan);
+    let mcpRuntime: PreparedMcpRuntime | undefined;
     const buildAttemptCommand = (attemptEnv: Env, options: BuildOptions): BuiltCommand => {
-      let built = withRunEnvironment(buildAgentCommand(parsed.agent!, options, attemptEnv), parsed.runId, nodeId);
+      const effectiveOptions = mcpRuntime ? { ...options, mcpRuntime: mcpRuntime.patch } : options;
+      const effectiveEnv = mcpRuntime ? { ...attemptEnv, ...mcpRuntime.commandEnv } : attemptEnv;
+      let built = withRunEnvironment(buildAgentCommand(parsed.agent!, effectiveOptions, effectiveEnv), parsed.runId, nodeId);
+      if (mcpRuntime) {
+        built = { ...built, env: { ...(built.env ?? {}), ...mcpRuntime.commandEnv } };
+      }
       const masks = Object.fromEntries(Object.entries(attemptEnv).filter(([, value]) => value === undefined));
       if (Object.keys(masks).length) built = { ...built, env: { ...built.env, ...masks } };
       if (parsed.docker) {
@@ -4935,7 +5042,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
       return 0;
     }
 
-    if (parsed.agent === "claude" && allow === "none") {
+    if (parsed.agent === "claude" && (allow === "none" || allow === "mcp")) {
       try {
         assertClaudeToolFreeVersion(initialBilling.env);
       } catch (error) {
@@ -4995,7 +5102,15 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
     const piCompletion = parsed.agent === "pi" ? new PiCompletionObserver() : undefined;
     let antigravityUsageTrace = "";
     let antigravityUsageCapture: AntigravityUsageCapture | undefined;
-    if (parsed.agent === "antigravity" && parsed.usage && !parsed.docker && !parsed.modal) {
+    if (mcpConfig) {
+      try {
+        mcpRuntime = prepareMcpRuntime(parsed.agent, mcpConfig.config, env, cwd);
+        command = buildAttemptCommand(initialBilling.env, nativeOptions);
+      } catch (error) {
+        throw toCliError(error);
+      }
+    }
+    if (parsed.agent === "antigravity" && parsed.usage && !parsed.docker && !parsed.modal && !mcpRuntime) {
       try {
         antigravityUsageCapture = prepareAntigravityUsageCapture(env, cwd);
         if (antigravityUsageCapture) {
@@ -5009,6 +5124,10 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
         displayStderr(`headless: could not prepare Antigravity usage capture: ${message}\n`);
       }
     }
+    const cleanupRunOverlays = (): void => {
+      antigravityUsageCapture?.cleanup();
+      mcpRuntime?.cleanup();
+    };
     try {
       try {
         if (parsed.runId && parsed.role && nodeId) {
@@ -5116,7 +5235,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
               captureRelevantTrace: Boolean(parsed.sdkFormat) || parsed.usage || (parsed.json && (Boolean(parsed.runId) || Boolean(parsed.sessionAlias))),
               maxFinalMessageTraceBytes: parsed.sdkFormat ? sdkCaptureLimitBytes : undefined,
               waitForStdoutDrain: parsed.sdkFormat === "ndjson" ? waitForSdkStdoutDrain : undefined,
-              cleanupBeforeParentSignalExit: antigravityUsageCapture?.cleanup, inheritedSignalListeners,
+              cleanupBeforeParentSignalExit: cleanupRunOverlays, inheritedSignalListeners,
             },
             );
           });
@@ -5124,7 +5243,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
         piCompletion?.end();
         waitingSpinner?.stop();
         antigravityUsageTrace = antigravityUsageCapture?.read() ?? "";
-        antigravityUsageCapture?.cleanup();
+        cleanupRunOverlays();
       }
 
       if (dockerSessionHome) {
