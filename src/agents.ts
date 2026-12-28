@@ -227,7 +227,7 @@ function withClaudeAllow(
     ];
   }
   if (allow === "read-only") {
-    return [...args, "--allowedTools", claudeReadOnlyTools];
+    return [...args, "--tools", claudeReadOnlyTools, "--allowedTools", claudeReadOnlyTools, "--permission-mode", "dontAsk"];
   }
   return allow === "yolo" || allow === undefined ? [...args, "--dangerously-skip-permissions"] : args;
 }

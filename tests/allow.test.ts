@@ -15,6 +15,15 @@ async function writeExecutable(path: string, source: string): Promise<void> {
   });
 }
 
+const claudeReadOnlyArgs = [
+  "--tools",
+  "Read,Grep,Glob,LS,WebFetch,WebSearch",
+  "--allowedTools",
+  "Read,Grep,Glob,LS,WebFetch,WebSearch",
+  "--permission-mode",
+  "dontAsk",
+];
+
 test("builds read-only commands for supported agents", () => {
   assert.deepEqual(buildAgentCommand("codex", { prompt: "hello", allow: "read-only" }, {}), {
     command: "codex",
@@ -44,8 +53,7 @@ test("builds read-only commands for supported agents", () => {
       "--output-format",
       "stream-json",
       "--verbose",
-      "--allowedTools",
-      "Read,Grep,Glob,LS,WebFetch,WebSearch",
+      ...claudeReadOnlyArgs,
     ],
   });
 
@@ -103,6 +111,25 @@ test("builds read-only commands for supported agents", () => {
     command: "sakana",
     args: ["--model", "fugu-max", "--permission-mode", "read-only", "--deny-network", "exec", "--json", "-"],
     stdinText: "hello",
+  });
+});
+
+test("builds a read-only Claude command for a resumed session with a prompt file", () => {
+  const options = { prompt: "", promptFile: "/tmp/prompt.txt", sessionId: "abc" };
+  assert.deepEqual(buildAgentCommand("claude", { ...options, sessionMode: "resume", allow: "read-only" }, {}), {
+    command: "claude",
+    args: [
+      "--model",
+      "claude-opus-4-6",
+      "-p",
+      "--resume",
+      "abc",
+      "--output-format",
+      "stream-json",
+      "--verbose",
+      ...claudeReadOnlyArgs,
+    ],
+    stdinFile: "/tmp/prompt.txt",
   });
 });
 
@@ -199,16 +226,12 @@ test("builds read-only interactive commands for tmux mode", () => {
     command: "codex",
     args: ["--sandbox", "read-only", "--ask-for-approval", "never", "--search", "--model", "gpt-5.5", "hello"],
   });
-  assert.deepEqual(buildInteractiveAgentCommand("claude", { prompt: "hello", allow: "read-only" }, {}), {
-    command: "claude",
-    args: [
-      "--model",
-      "claude-opus-4-6",
-      "--allowedTools",
-      "Read,Grep,Glob,LS,WebFetch,WebSearch",
-      "hello",
-    ],
-  });
+  for (const prompt of ["hello", "- summarize this file"]) {
+    assert.deepEqual(buildInteractiveAgentCommand("claude", { prompt, allow: "read-only" }, {}), {
+      command: "claude",
+      args: ["--model", "claude-opus-4-6", ...claudeReadOnlyArgs, prompt],
+    });
+  }
   assert.deepEqual(buildInteractiveAgentCommand("gemini", { prompt: "hello", allow: "read-only" }, {}), {
     command: "gemini",
     args: ["--model", "gemini-3.1-pro-preview", "--skip-trust", "--approval-mode", "plan", "hello"],
@@ -530,6 +553,38 @@ test("CLI Antigravity tmux print-command includes allow mode flags", async () =>
 
   assert.equal(code, 0);
   assert.match(stdout.join(""), /agy --mode plan --sandbox/);
+});
+
+test("CLI gives the Claude reviewer read-only tools and returns the final answer", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "headless-reviewer-test-"));
+  try {
+    const bin = join(dir, "reviewer.cjs");
+    const captureFile = join(dir, "args.json");
+    await writeExecutable(
+      bin,
+      [
+        "#!/usr/bin/env node",
+        'require("node:fs").writeFileSync(process.env.HEADLESS_CAPTURE, JSON.stringify(process.argv.slice(2)));',
+        'console.log(JSON.stringify({ type: "result", subtype: "success", result: "No findings." }));',
+      ].join("\n"),
+    );
+
+    const stdout: string[] = [];
+    const code = await runCli(["claude", "--role", "reviewer", "--prompt", "Review this file."], {
+      env: { PATH: process.env.PATH, CLAUDE_CODE_BIN: bin, HEADLESS_CAPTURE: captureFile },
+      stdout: (text) => stdout.push(text),
+    });
+
+    assert.equal(code, 0);
+    assert.equal(stdout.join("").trim(), "No findings.");
+    const args: string[] = JSON.parse(readFileSync(captureFile, "utf8"));
+    const prompt = args[args.indexOf("-p") + 1];
+    assert.match(prompt, /Role: reviewer\b/);
+    assert.match(prompt, /Review this file\./);
+    assert.deepEqual(args.slice(args.indexOf("--verbose") + 1), claudeReadOnlyArgs);
+  } finally {
+    rmSync(dir, { force: true, recursive: true });
+  }
 });
 
 test("CLI execution passes command environment overrides", async () => {
