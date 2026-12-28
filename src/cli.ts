@@ -42,14 +42,18 @@ import {
   listAgents,
   OutputSchemaError,
   readOutputSchema,
+  supportsAddDir,
   supportsAllowMcp,
   supportsAllowNone,
+  supportsIsolated,
   supportsOutputSchema,
   waitTierForAgent,
 } from "./agents.js";
 import { prepareAntigravityUsageCapture, type AntigravityUsageCapture } from "./antigravity-usage.js";
 import {
   McpConfigError,
+  prepareAntigravityIsolatedRuntime,
+  prepareAntigravityReadOnlyRuntime,
   prepareAntigravityToolFreeRuntime,
   prepareMcpRuntime,
   readMcpConfig,
@@ -237,6 +241,8 @@ interface ParsedArgs {
   acpRegistryFile?: string;
   acpRegistryUrl?: string;
   workDir?: string;
+  addDirs: string[];
+  isolated: boolean;
   execWrapper?: string;
   tmuxName?: string;
   sessionAlias?: string;
@@ -359,6 +365,8 @@ function usage(): string {
     "  --prompt, -p <text>   Prompt text.",
     "  --prompt-file <path>  Read prompt from a file.",
     "  --work-dir, -C <path> Run from this directory.",
+    "  --add-dir <path>      Additional readable directory (repeatable; antigravity, claude, codex, gemini).",
+    "  --isolated            Run with an ephemeral isolated profile (no user rules, skills, MCPs, or shared server).",
     "  --exec-wrapper <cmd> Wrap local agent execution (e.g. bwrap, firejail, or script).",
     "  --docker             Run the agent inside Docker; use --session for durable turns.",
     "  --docker-image <img> Docker image. Defaults to ghcr.io/roberttlange/headless:latest.",
@@ -426,6 +434,8 @@ function parseArgs(argv: string[]): ParsedArgs {
     cronForce: false,
     dependsOn: [],
     teamSpecs: [],
+    addDirs: [],
+    isolated: false,
     docker: false,
     dockerArgs: [],
     dockerEnv: [],
@@ -583,6 +593,12 @@ function parseArgs(argv: string[]): ParsedArgs {
       case "--work-dir":
       case "-C":
         parsed.workDir = takeValue(args, arg);
+        break;
+      case "--add-dir":
+        parsed.addDirs.push(takeValue(args, arg));
+        break;
+      case "--isolated":
+        parsed.isolated = true;
         break;
       case "--exec-wrapper":
         parsed.execWrapper = takeValue(args, arg);
@@ -4586,6 +4602,24 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
     validateAllowNone(parsed, allow, profile);
     const mcpConfig = resolveMcpConfig(parsed, allow, profile);
     const outputSchema = resolveOutputSchema(parsed);
+    const resolvedAddDirs = parsed.addDirs.map((dir) => resolve(cwd ?? process.cwd(), dir));
+    if (resolvedAddDirs.length > 0 && !supportsAddDir(parsed.agent)) {
+      throw new CliError("--add-dir is supported only by antigravity, claude, codex, and gemini");
+    }
+    if (parsed.isolated) {
+      if (!supportsIsolated(parsed.agent)) {
+        throw new CliError("--isolated is supported only by antigravity, claude, and codex");
+      }
+      if (parsed.tmux) {
+        throw new CliError("--isolated cannot be used with --tmux");
+      }
+      if (parsed.sessionAlias) {
+        throw new CliError("--isolated cannot be used with --session");
+      }
+      if (profile !== undefined) {
+        throw new CliError("--isolated cannot be used with --profile");
+      }
+    }
     const team = parsed.teamSpecs.length > 0 ? expandTeamSpecs(parsed.agent, parsed.teamSpecs) : [];
     if (parsed.runId && parsed.role && coordination === "session" && team.some((teamNode) => teamNode.agent === "sakana")) {
       throw new CliError("sakana run nodes do not support session coordination; use --coordination oneshot or --coordination tmux");
@@ -5011,7 +5045,10 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
     const nativeOptions = applySessionPlan({
       prompt: composedPrompt,
       promptFile: parsed.role || parsed.runId || (systemPrompt !== undefined && parsed.agent !== "claude") ? undefined : prompt.promptFile,
-      workDir: cwd ?? process.cwd(), model: configuredDefaults.model, profile: effectiveProfile,
+      workDir: cwd ?? process.cwd(),
+      addDirs: resolvedAddDirs.length > 0 ? resolvedAddDirs : undefined,
+      isolated: parsed.isolated || undefined,
+      model: configuredDefaults.model, profile: effectiveProfile,
       allow,
       mcpConfigFile: mcpConfig?.file,
       mcpConfig: mcpConfig?.config,
@@ -5145,6 +5182,20 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
     } else if (allow === "none" && parsed.agent === "antigravity") {
       try {
         mcpRuntime = prepareAntigravityToolFreeRuntime(env, cwd);
+        command = buildAttemptCommand(initialBilling.env, nativeOptions);
+      } catch (error) {
+        throw toCliError(error);
+      }
+    } else if (allow === "read-only" && parsed.agent === "antigravity" && !parsed.docker && !parsed.modal) {
+      try {
+        mcpRuntime = prepareAntigravityReadOnlyRuntime(env, cwd, nativeOptions.addDirs);
+        command = buildAttemptCommand(initialBilling.env, nativeOptions);
+      } catch (error) {
+        throw toCliError(error);
+      }
+    } else if (parsed.isolated && parsed.agent === "antigravity" && !parsed.docker && !parsed.modal) {
+      try {
+        mcpRuntime = prepareAntigravityIsolatedRuntime(env, cwd);
         command = buildAttemptCommand(initialBilling.env, nativeOptions);
       } catch (error) {
         throw toCliError(error);

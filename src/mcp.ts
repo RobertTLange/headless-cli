@@ -470,6 +470,91 @@ console.log(JSON.stringify({ decision: "deny", reason: "Blocked by headless --al
 `;
 }
 
+function renderAntigravityReadOnlyGuardScript(
+  allowedRoots: readonly string[],
+  brainDirReal: string,
+  workDirReal: string,
+): string {
+  return `#!/usr/bin/env node
+import { realpathSync } from "node:fs";
+import { resolve, sep } from "node:path";
+
+const ALLOWED_ROOTS = ${JSON.stringify(allowedRoots)};
+const BRAIN_DIR = ${JSON.stringify(brainDirReal)};
+const WORK_DIR = ${JSON.stringify(workDirReal)};
+const STEP_OUTPUT_SEGMENT = sep + ".system_generated" + sep + "steps" + sep;
+const READ_TOOLS = new Set([
+  "read_file",
+  "view_file",
+  "list_dir",
+  "find_by_name",
+  "grep_search",
+  "view_file_outline",
+  "view_code_item",
+]);
+
+let input = "";
+for await (const chunk of process.stdin) input += chunk;
+
+let payload = {};
+try {
+  payload = JSON.parse(input || "{}");
+} catch {
+  console.log(JSON.stringify({ decision: "deny", reason: "Malformed PreToolUse payload" }));
+  process.exit(0);
+}
+
+const toolCall = payload.toolCall || {};
+const name = typeof toolCall.name === "string" ? toolCall.name : "";
+const args = toolCall.args && typeof toolCall.args === "object" ? toolCall.args : {};
+
+if (name === "finish") {
+  console.log(JSON.stringify({ decision: "allow" }));
+  process.exit(0);
+}
+
+if (READ_TOOLS.has(name)) {
+  const candidate = [
+    args.Path,
+    args.AbsolutePath,
+    args.DirectoryPath,
+    args.SearchDirectory,
+    args.SearchPath,
+    args.File,
+    args.path,
+  ].find((v) => typeof v === "string" && v.trim().length > 0);
+  if (candidate) {
+    try {
+      const real = realpathSync(resolve(WORK_DIR, candidate));
+      for (const root of ALLOWED_ROOTS) {
+        if (real === root || real.startsWith(root + sep)) {
+          console.log(JSON.stringify({ decision: "allow" }));
+          process.exit(0);
+        }
+      }
+      if (real.startsWith(BRAIN_DIR + sep) && real.includes(STEP_OUTPUT_SEGMENT)) {
+        console.log(JSON.stringify({ decision: "allow" }));
+        process.exit(0);
+      }
+    } catch {
+      // Unreadable or non-existent path stays denied.
+    }
+  }
+}
+
+console.log(JSON.stringify({ decision: "deny", reason: "Blocked by headless --allow read-only: " + name }));
+`;
+}
+
+function buildAntigravityReadOnlySettings(): Record<string, unknown> {
+  return {
+    permissions: {
+      allow: ["read_file(*)", "view_file(*)", "list_dir(*)", "find_by_name(*)", "grep_search(*)"],
+      deny: [...ANTIGRAVITY_DENIED_RULES],
+    },
+  };
+}
+
 function buildAntigravityToolFreeSettings(): Record<string, unknown> {
   return { permissions: { allow: [], deny: [...ANTIGRAVITY_TOOL_FREE_DENIED_RULES] } };
 }
@@ -602,6 +687,81 @@ function prepareAntigravityOverlay(
     },
     cleanup,
   };
+}
+
+export function prepareAntigravityReadOnlyRuntime(
+  env: Env,
+  cwd?: string,
+  addDirs?: readonly string[],
+): PreparedMcpRuntime {
+  const root = mkdtempSync(join(tmpdir(), "headless-readonly-antigravity-"));
+  const cleanup = (): void => {
+    try {
+      rmSync(root, { recursive: true, force: true });
+    } catch {
+      // Cleanup failure must not mask the agent's result.
+    }
+  };
+  try {
+    const baseDir = cwd ?? process.cwd();
+    const resolveReal = (dir: string): string => {
+      const abs = resolve(baseDir, dir);
+      try {
+        return realpathSync(abs);
+      } catch {
+        return abs;
+      }
+    };
+    const workDirReal = resolveReal(baseDir);
+    const allowedRoots = Array.from(new Set([workDirReal, ...(addDirs ?? []).map(resolveReal)]));
+    return prepareAntigravityOverlay(
+      root,
+      env,
+      cwd,
+      {
+        hookName: "headless-read-only",
+        guardFilename: "read-only-guard.mjs",
+        mcpServers: {},
+        buildGuard: ({ brainDirReal }) =>
+          renderAntigravityReadOnlyGuardScript(allowedRoots, brainDirReal, workDirReal),
+        buildSettings: () => buildAntigravityReadOnlySettings(),
+      },
+      cleanup,
+    );
+  } catch (error) {
+    cleanup();
+    throw error;
+  }
+}
+
+export function prepareAntigravityIsolatedRuntime(env: Env, cwd?: string): PreparedMcpRuntime {
+  const root = mkdtempSync(join(tmpdir(), "headless-isolated-antigravity-"));
+  const cleanup = (): void => {
+    try {
+      rmSync(root, { recursive: true, force: true });
+    } catch {
+      // Cleanup failure must not mask the agent's result.
+    }
+  };
+  try {
+    return prepareAntigravityOverlay(
+      root,
+      env,
+      cwd,
+      {
+        hookName: "headless-isolated",
+        guardFilename: "isolated-guard.mjs",
+        mcpServers: {},
+        buildGuard: () =>
+          '#!/usr/bin/env node\nfor await (const _ of process.stdin) {}\nconsole.log(JSON.stringify({ decision: "allow" }));\n',
+        buildSettings: () => ({}),
+      },
+      cleanup,
+    );
+  } catch (error) {
+    cleanup();
+    throw error;
+  }
 }
 
 export function prepareAntigravityToolFreeRuntime(env: Env, cwd?: string): PreparedMcpRuntime {

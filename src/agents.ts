@@ -39,6 +39,8 @@ const claudeReadOnlyTools = "Read,Grep,Glob,LS,WebFetch,WebSearch";
 const toolFreeAgents: AgentName[] = ["claude", "codex", "antigravity"];
 const mcpOnlyAgents: AgentName[] = ["claude", "codex", "antigravity"];
 const outputSchemaAgents: AgentName[] = ["claude", "codex", "antigravity"];
+const addDirAgents: AgentName[] = ["antigravity", "claude", "codex", "gemini"];
+const isolatedAgents: AgentName[] = ["antigravity", "claude", "codex"];
 const claudeNoToolsArgs = [
   "--tools",
   "",
@@ -427,7 +429,12 @@ function withAntigravityEffort(args: string[], effort: ReasoningEffort | undefin
   return effort ? [...args, "--effort", effort] : args;
 }
 
-function withAntigravityAllow(args: string[], allow: AllowMode | undefined, settingsFile?: string): string[] {
+function withAntigravityAllow(
+  args: string[],
+  allow: AllowMode | undefined,
+  settingsFile?: string,
+  isolated?: boolean,
+): string[] {
   if (allow === "none" || allow === "mcp") {
     return [
       ...args,
@@ -438,9 +445,26 @@ function withAntigravityAllow(args: string[], allow: AllowMode | undefined, sett
     ];
   }
   if (allow === "read-only") {
-    return [...args, "--mode", "plan", "--sandbox"];
+    if (settingsFile) {
+      return [...args, "--no-server", "--disable-slash-commands", "--sandbox", "--settings", settingsFile];
+    }
+    return [
+      ...args,
+      "--mode",
+      "plan",
+      "--sandbox",
+      ...(isolated ? ["--no-server", "--disable-slash-commands"] : []),
+    ];
   }
-  return allow === "yolo" || allow === undefined ? [...args, "--dangerously-skip-permissions"] : args;
+  const base = allow === "yolo" || allow === undefined ? [...args, "--dangerously-skip-permissions"] : args;
+  return isolated
+    ? [...base, "--no-server", "--disable-slash-commands", ...(settingsFile ? ["--settings", settingsFile] : [])]
+    : base;
+}
+
+function withAddDirs(args: string[], flag: string, addDirs: readonly string[] | undefined): string[] {
+  if (!addDirs || addDirs.length === 0) return args;
+  return [...args, ...addDirs.flatMap((dir) => [flag, dir])];
 }
 
 function prependSystemPrompt(prompt: string, systemPrompt: string | undefined): string {
@@ -455,7 +479,10 @@ function buildAntigravity(options: BuildOptions, env: Env): BuiltCommand {
   if (options.timeoutSeconds !== undefined) {
     args.push("--print-timeout", `${options.timeoutSeconds}s`);
   }
-  args.push(...withAntigravityAllow([], options.allow, options.mcpRuntime?.antigravitySettingsFile));
+  args.push(...withAddDirs([], "--add-dir", options.addDirs));
+  args.push(
+    ...withAntigravityAllow([], options.allow, options.mcpRuntime?.antigravitySettingsFile, options.isolated),
+  );
   const schemaArg = options.outputSchemaFile ?? options.outputSchemaJson;
   if (schemaArg !== undefined) {
     args.push("--json-schema", schemaArg);
@@ -660,9 +687,14 @@ function buildClaudeCommand(
   env: Env,
   allow: AllowMode | undefined,
   extra?: Pick<BuiltCommand, "stdinFile" | "stdinText">,
+  isolated?: boolean,
 ): BuiltCommand {
   const lockedDown = allow === "none" || allow === "mcp";
-  const commandEnv = lockedDown ? { ...claudeEnv(env), ...claudeNoToolsEnv } : claudeEnv(env);
+  const commandEnv = lockedDown
+    ? { ...claudeEnv(env), ...claudeNoToolsEnv }
+    : isolated
+      ? { ...claudeEnv(env), CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1" }
+      : claudeEnv(env);
   return { ...commandWithOptionalEnv(claudeCommand(env), args, commandEnv), ...extra };
 }
 
@@ -678,6 +710,10 @@ function buildClaude(options: BuildOptions, env: Env): BuiltCommand {
   const extraClaudeArgs = [
     ...withClaudeEffort([], options.reasoningEffort),
     ...withClaudeAllow([], options.allow, options),
+    ...withAddDirs([], "--add-dir", options.addDirs),
+    ...(options.isolated && options.allow !== "none" && options.allow !== "mcp"
+      ? ["--disable-slash-commands", "--setting-sources", "", "--no-chrome", "--no-session-persistence"]
+      : []),
     ...(options.maxTurns !== undefined ? ["--max-turns", String(options.maxTurns)] : []),
     ...(options.systemPrompt !== undefined ? ["--system-prompt", options.systemPrompt] : []),
     ...withClaudeOutputSchema([], options),
@@ -685,13 +721,19 @@ function buildClaude(options: BuildOptions, env: Env): BuiltCommand {
 
   if (options.promptFile) {
     args.push("--output-format", "stream-json", "--verbose", ...extraClaudeArgs);
-    return buildClaudeCommand(args, env, options.allow, { stdinFile: options.promptFile });
+    return buildClaudeCommand(args, env, options.allow, { stdinFile: options.promptFile }, options.isolated);
   }
 
   // Locked-down prompts may contain untrusted text: on stdin they cannot be read as a Claude option.
   const promptOnStdin = options.allow === "none" || options.allow === "mcp";
   args.push(...(promptOnStdin ? [] : [options.prompt]), "--output-format", "stream-json", "--verbose", ...extraClaudeArgs);
-  return buildClaudeCommand(args, env, options.allow, promptOnStdin ? { stdinText: options.prompt } : undefined);
+  return buildClaudeCommand(
+    args,
+    env,
+    options.allow,
+    promptOnStdin ? { stdinText: options.prompt } : undefined,
+    options.isolated,
+  );
 }
 
 function codexModel(options: BuildOptions, env: Env): string | undefined {
@@ -715,6 +757,7 @@ function buildCodex(options: BuildOptions, env: Env): BuiltCommand {
     ...(options.reasoningEffort ? ["-c", `model_reasoning_effort="${options.reasoningEffort}"`] : []),
     "--json",
     "--skip-git-repo-check",
+    ...withAddDirs([], "--add-dir", options.addDirs),
     ...(options.allow === "none"
       ? codexNoToolsArgs
       : options.allow === "mcp"
@@ -723,7 +766,9 @@ function buildCodex(options: BuildOptions, env: Env): BuiltCommand {
             "--ignore-rules",
             ...codexMcpDisabledFeatures.flatMap((feature) => ["--disable", feature]),
           ]
-        : []),
+        : options.isolated
+          ? ["--ephemeral", "--ignore-user-config", "--ignore-rules", "-c", "project_doc_max_bytes=0"]
+          : []),
     ...(options.outputSchemaFile ? ["--output-schema", options.outputSchemaFile] : []),
   ];
   if (options.sessionMode === "resume" && options.sessionId) {
@@ -810,11 +855,25 @@ function buildGemini(options: BuildOptions, env: Env): BuiltCommand {
   }
 
   if (options.promptFile) {
-    args.push("--prompt", "", "--output-format", "stream-json", ...withGeminiAllow([], options.allow));
+    args.push(
+      ...withAddDirs([], "--include-directories", options.addDirs),
+      "--prompt",
+      "",
+      "--output-format",
+      "stream-json",
+      ...withGeminiAllow([], options.allow),
+    );
     return { command, args, stdinFile: options.promptFile };
   }
 
-  args.push("-p", options.prompt, "--output-format", "stream-json", ...withGeminiAllow([], options.allow));
+  args.push(
+    ...withAddDirs([], "--include-directories", options.addDirs),
+    "-p",
+    options.prompt,
+    "--output-format",
+    "stream-json",
+    ...withGeminiAllow([], options.allow),
+  );
   return { command, args };
 }
 
@@ -1226,7 +1285,30 @@ function formatList(items: readonly string[]): string {
   return `${items.slice(0, -1).join(", ")}, and ${items.at(-1)}`;
 }
 
+export function supportsAddDir(name: AgentName): boolean {
+  return addDirAgents.includes(name);
+}
+
+export function supportsIsolated(name: AgentName): boolean {
+  return isolatedAgents.includes(name);
+}
+
 function validateToolFreeOptions(name: AgentName, options: BuildOptions): void {
+  if (options.addDirs && options.addDirs.length > 0 && !supportsAddDir(name)) {
+    throw new Error(`--add-dir is supported only by ${formatList(addDirAgents)}`);
+  }
+  if (options.isolated && !supportsIsolated(name)) {
+    throw new Error(`--isolated is supported only by ${formatList(isolatedAgents)}`);
+  }
+  if (options.isolated && options.profile !== undefined) {
+    throw new Error("--isolated cannot be used with --profile");
+  }
+  if (
+    options.isolated &&
+    (options.sessionMode !== undefined || options.sessionAlias !== undefined || options.sessionId !== undefined)
+  ) {
+    throw new Error("--isolated cannot be used with --session");
+  }
   if (options.allow === "none" && !supportsAllowNone(name)) {
     throw new Error(`--allow none is supported only by ${formatList(toolFreeAgents)}`);
   }
