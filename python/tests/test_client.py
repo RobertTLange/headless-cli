@@ -667,3 +667,31 @@ def test_run_forwards_allow_mcp_and_related_options(
         "--sdk-format",
         "json",
     ]
+
+
+def test_run_forwards_add_dirs_and_isolated(
+    fake_headless: tuple[Path, Path],
+) -> None:
+    binary, record = fake_headless
+    client = Headless(binary=binary, env={"FAKE_HEADLESS_RECORD": str(record)})
+
+    client.run(
+        "antigravity",
+        prompt="grade output",
+        allow="read-only",
+        add_dirs=["/tmp/tests", Path("/tmp/rubric")],
+        isolated=True,
+    )
+
+    assert read_record(record)["argv"] == [
+        "antigravity",
+        "--allow",
+        "read-only",
+        "--add-dir",
+        "/tmp/tests",
+        "--add-dir",
+        "/tmp/rubric",
+        "--isolated",
+        "--sdk-format",
+        "json",
+    ]

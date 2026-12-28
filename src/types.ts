@@ -22,6 +22,10 @@ export interface BuildOptions {
   prompt: string;
   promptFile?: string;
   workDir?: string;
+  // Additional readable directories forwarded natively (`--add-dir` / `--include-directories`).
+  addDirs?: string[];
+  // Run with an ephemeral isolated profile (no user rules, skills, MCPs, or shared server).
+  isolated?: boolean;
   model?: string;
   profile?: string;
   allow?: AllowMode;

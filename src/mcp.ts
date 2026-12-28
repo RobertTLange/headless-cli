@@ -2,12 +2,12 @@ import {
   chmodSync,
   closeSync,
   constants,
+  copyFileSync,
   existsSync,
   fstatSync,
   mkdirSync,
   mkdtempSync,
   openSync,
-  readdirSync,
   readSync,
   realpathSync,
   rmSync,
@@ -15,8 +15,9 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 
+import { setupAntigravityStatusLineCapture } from "./antigravity-usage.js";
 import { quoteArg } from "./shell.js";
 import type { AgentName, Env } from "./types.js";
 
@@ -49,7 +50,13 @@ export interface McpRuntimePatch {
 export interface PreparedMcpRuntime {
   patch: McpRuntimePatch;
   commandEnv: Env;
+  readUsageTrace?: () => string;
   cleanup(): void;
+}
+
+export interface AntigravityOverlayOptions {
+  captureUsage?: boolean;
+  sessionState?: "ephemeral" | "preserve";
 }
 
 export class McpConfigError extends Error {
@@ -136,20 +143,32 @@ const ANTIGRAVITY_TOOL_FREE_DENIED_RULES = [
   "list_browser_pages(*)",
 ];
 
-const ANTIGRAVITY_OVERLAY_EXCLUDED = new Set([
-  "settings.json",
-  "mcp",
-  "hooks.json",
-  "brain",
-  "cache",
-  "conversations",
+const ANTIGRAVITY_READ_ONLY_TOOLS = [
+  "read_file",
+  "view_file",
+  "list_dir",
+  "find_by_name",
+  "grep_search",
+  "view_file_outline",
+  "view_code_item",
+] as const;
+
+const ANTIGRAVITY_READ_ONLY_TOOL_RULES = new Set(ANTIGRAVITY_READ_ONLY_TOOLS.map((tool) => `${tool}(*)`));
+
+const ANTIGRAVITY_OVERLAY_AUTH_FILES = [
+  "antigravity-oauth-token",
+  "installation_id",
+  "jetski_state.pbtxt",
+] as const;
+
+const ANTIGRAVITY_SESSION_STATE_DIRS = ["brain", "cache", "conversations"] as const;
+
+const ANTIGRAVITY_SESSION_STATE_FILES = [
   "conversation_summaries.db",
+  "conversation_summaries.db-wal",
+  "conversation_summaries.db-shm",
   "history.jsonl",
-  "annotations",
-  "implicit",
-  "log",
-  "crashes",
-]);
+] as const;
 
 function readBoundedRegularFile(path: string, maxBytes: number): string {
   const openFlags = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0);
@@ -470,6 +489,132 @@ console.log(JSON.stringify({ decision: "deny", reason: "Blocked by headless --al
 `;
 }
 
+function renderAntigravityReadOnlyGuardScript(
+  allowedRoots: readonly string[],
+  brainDirReal: string,
+  workDirReal: string,
+): string {
+  return `#!/usr/bin/env node
+import { realpathSync } from "node:fs";
+import { resolve, sep } from "node:path";
+
+const ALLOWED_ROOTS = ${JSON.stringify(allowedRoots)};
+const BRAIN_DIR = ${JSON.stringify(brainDirReal)};
+const WORK_DIR = ${JSON.stringify(workDirReal)};
+const STEP_OUTPUT_SEGMENT = sep + ".system_generated" + sep + "steps" + sep;
+const TOOL_PATH_KEYS = {
+  read_file: ["Path", "AbsolutePath", "path"],
+  view_file: ["AbsolutePath", "Path", "path"],
+  list_dir: ["DirectoryPath", "Path", "path"],
+  find_by_name: ["SearchDirectory", "DirectoryPath", "Path", "path"],
+  grep_search: ["SearchPath", "SearchDirectory", "Path", "path"],
+  view_file_outline: ["AbsolutePath", "Path", "path"],
+  view_code_item: ["File", "AbsolutePath", "Path", "path"],
+};
+const NORMALIZED_PATH_KEYS = new Set([
+  "path",
+  "absolutepath",
+  "directorypath",
+  "searchdirectory",
+  "searchpath",
+  "file",
+  "filepath",
+  "targetfile",
+  "targetdir",
+  "root",
+  "cwd",
+  "dir",
+  "directory",
+]);
+
+function normalizeKey(key) {
+  return key.toLowerCase().replace(/_/g, "");
+}
+
+function isWithinRoot(real, root) {
+  if (real === root) return true;
+  const prefix = root.endsWith(sep) ? root : root + sep;
+  return real.startsWith(prefix);
+}
+
+function isAllowedPath(candidate) {
+  if (typeof candidate !== "string" || candidate.trim().length === 0) return false;
+  try {
+    const real = realpathSync(resolve(WORK_DIR, candidate));
+    for (const root of ALLOWED_ROOTS) {
+      if (isWithinRoot(real, root)) return true;
+    }
+    if (isWithinRoot(real, BRAIN_DIR) && real.includes(STEP_OUTPUT_SEGMENT)) {
+      return true;
+    }
+  } catch {
+    // Unreadable or non-existent path stays denied.
+  }
+  return false;
+}
+
+let input = "";
+for await (const chunk of process.stdin) input += chunk;
+
+let payload = {};
+try {
+  payload = JSON.parse(input || "{}");
+} catch {
+  console.log(JSON.stringify({ decision: "deny", reason: "Malformed PreToolUse payload" }));
+  process.exit(0);
+}
+
+const toolCall = payload.toolCall || {};
+const name = typeof toolCall.name === "string" ? toolCall.name : "";
+const args = toolCall.args && typeof toolCall.args === "object" && !Array.isArray(toolCall.args) ? toolCall.args : {};
+
+if (name === "finish") {
+  console.log(JSON.stringify({ decision: "allow" }));
+  process.exit(0);
+}
+
+if (Object.hasOwn(TOOL_PATH_KEYS, name)) {
+  const expectedKeys = TOOL_PATH_KEYS[name];
+  const presentKeys = Object.keys(args).filter((k) => args[k] !== undefined && args[k] !== null);
+  const presentExpected = expectedKeys.filter((k) => Object.hasOwn(args, k) && args[k] !== undefined && args[k] !== null);
+  const presentPathKeys = presentKeys.filter((k) => expectedKeys.includes(k) || NORMALIZED_PATH_KEYS.has(normalizeKey(k)));
+  if (
+    presentExpected.length > 0 &&
+    presentPathKeys.every((k) => expectedKeys.includes(k)) &&
+    presentPathKeys.every((k) => isAllowedPath(args[k]))
+  ) {
+    console.log(JSON.stringify({ decision: "allow" }));
+    process.exit(0);
+  }
+}
+
+console.log(JSON.stringify({ decision: "deny", reason: "Blocked by headless --allow read-only: " + name }));
+`;
+}
+
+function toGlobRoot(path: string): string {
+  return path.replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+}
+
+function buildAntigravityReadOnlySettings(
+  allowedRoots: readonly string[],
+  brainDirReal: string,
+): Record<string, unknown> {
+  const allow: string[] = [];
+  for (const root of allowedRoots) {
+    const globRoot = toGlobRoot(root);
+    const descendants = globRoot === "/" ? "/**" : `${globRoot}/**`;
+    for (const tool of ANTIGRAVITY_READ_ONLY_TOOLS) {
+      allow.push(`${tool}(${globRoot})`, `${tool}(${descendants})`);
+    }
+  }
+  const brainGlob = toGlobRoot(brainDirReal);
+  const stepPattern = `${brainGlob === "/" ? "" : brainGlob}/**/.system_generated/steps/**`;
+  allow.push(`read_file(${stepPattern})`, `view_file(${stepPattern})`);
+  const deny = ANTIGRAVITY_TOOL_FREE_DENIED_RULES.filter((rule) => !ANTIGRAVITY_READ_ONLY_TOOL_RULES.has(rule));
+  return { permissions: { allow, deny } };
+}
+
 function buildAntigravityToolFreeSettings(): Record<string, unknown> {
   return { permissions: { allow: [], deny: [...ANTIGRAVITY_TOOL_FREE_DENIED_RULES] } };
 }
@@ -508,13 +653,56 @@ function nonEmptyPath(value: string | undefined): string | undefined {
   return value?.trim() ? value : undefined;
 }
 
-function linkSelectedChildren(source: string, target: string, excluded: Set<string>): void {
+function canonicalProspectivePath(path: string): string {
+  let existingPath = resolve(path);
+  const missingSegments: string[] = [];
+  while (!existsSync(existingPath)) {
+    missingSegments.unshift(basename(existingPath));
+    const parent = dirname(existingPath);
+    if (parent === existingPath) break;
+    existingPath = parent;
+  }
+  try {
+    return resolve(realpathSync(existingPath), ...missingSegments);
+  } catch {
+    return resolve(existingPath, ...missingSegments);
+  }
+}
+
+function copyAllowlistedFiles(source: string, target: string, names: readonly string[]): void {
   mkdirSync(target, { recursive: true, mode: 0o700 });
   if (!existsSync(source)) return;
-  for (const entry of readdirSync(source)) {
-    if (excluded.has(entry)) continue;
-    symlinkSync(join(source, entry), join(target, entry));
+  for (const name of names) {
+    const src = join(source, name);
+    if (!existsSync(src)) continue;
+    const dst = join(target, name);
+    copyFileSync(src, dst);
+    chmodSync(dst, 0o600);
   }
+}
+
+function linkSessionState(realAppDir: string, overlayAppDir: string): void {
+  for (const dir of ANTIGRAVITY_SESSION_STATE_DIRS) {
+    const src = join(realAppDir, dir);
+    mkdirSync(src, { recursive: true, mode: 0o700 });
+    symlinkSync(src, join(overlayAppDir, dir), process.platform === "win32" ? "junction" : "dir");
+  }
+  for (const file of ANTIGRAVITY_SESSION_STATE_FILES) {
+    const src = join(realAppDir, file);
+    if (!existsSync(src)) continue;
+    try {
+      symlinkSync(src, join(overlayAppDir, file));
+    } catch {
+      // Best effort on platforms without file symlink privileges.
+    }
+  }
+}
+
+function formatHookCommand(executable: string, scriptPath: string): string {
+  if (process.platform === "win32") {
+    return `${JSON.stringify(executable)} ${JSON.stringify(scriptPath)}`;
+  }
+  return `${quoteArg(executable)} ${quoteArg(scriptPath)}`;
 }
 
 function prepareAntigravityOverlay(
@@ -522,13 +710,14 @@ function prepareAntigravityOverlay(
   env: Env,
   cwd: string | undefined,
   mode: {
-    hookName: string;
-    guardFilename: string;
+    hookName?: string;
+    guardFilename?: string;
     mcpServers: Record<string, unknown>;
-    buildGuard: (paths: { mcpDirReal: string; brainDirReal: string }) => string;
+    buildGuard?: (paths: { mcpDirReal: string; brainDirReal: string }) => string;
     buildSettings: (paths: { mcpDirReal: string; brainDirReal: string }) => Record<string, unknown>;
   },
   cleanup: () => void,
+  options: AntigravityOverlayOptions = {},
 ): PreparedMcpRuntime {
   const baseDir = cwd ?? process.cwd();
   const configuredAppDir = nonEmptyPath(env.ANTIGRAVITY_HOME) ?? nonEmptyPath(env.AGY_HOME);
@@ -550,11 +739,15 @@ function prepareAntigravityOverlay(
   mkdirSync(overlayConfig, { recursive: true, mode: 0o700 });
   mkdirSync(overlayAppDir, { recursive: true, mode: 0o700 });
   if (realAppDir && existsSync(realAppDir)) {
-    // Link only auth/runtime state; keep personal conversations, history, settings, and MCPs out.
-    linkSelectedChildren(realAppDir, overlayAppDir, ANTIGRAVITY_OVERLAY_EXCLUDED);
+    // Copy only minimal auth/installation files; keep personal conversations, media, worktrees, settings, and MCPs out.
+    copyAllowlistedFiles(realAppDir, overlayAppDir, ANTIGRAVITY_OVERLAY_AUTH_FILES);
   }
-  for (const ephemeralDir of ["brain", "cache"]) {
-    mkdirSync(join(overlayAppDir, ephemeralDir), { recursive: true, mode: 0o700 });
+  if (options.sessionState === "preserve" && realAppDir && existsSync(realAppDir)) {
+    linkSessionState(realAppDir, overlayAppDir);
+  } else {
+    for (const ephemeralDir of ["brain", "cache"]) {
+      mkdirSync(join(overlayAppDir, ephemeralDir), { recursive: true, mode: 0o700 });
+    }
   }
   mkdirSync(overlayMcpDir, { recursive: true, mode: 0o700 });
   const mcpDirReal = realpathSync(overlayMcpDir);
@@ -566,28 +759,37 @@ function prepareAntigravityOverlay(
     { mode: 0o600 },
   );
 
-  const guardScript = join(root, mode.guardFilename);
-  writeFileSync(guardScript, mode.buildGuard({ mcpDirReal, brainDirReal }), { mode: 0o700 });
-  chmodSync(guardScript, 0o700);
-  const hooks = {
-    [mode.hookName]: {
-      PreToolUse: [
-        {
-          matcher: ".*",
-          hooks: [
-            {
-              type: "command",
-              command: `${quoteArg(process.execPath)} ${quoteArg(guardScript)}`,
-              timeout: 10,
-            },
-          ],
-        },
-      ],
-    },
-  };
-  writeFileSync(join(overlayConfig, "hooks.json"), `${JSON.stringify(hooks, null, 2)}\n`, { mode: 0o600 });
+  if (mode.buildGuard && mode.hookName && mode.guardFilename) {
+    const guardScript = join(root, mode.guardFilename);
+    writeFileSync(guardScript, mode.buildGuard({ mcpDirReal, brainDirReal }), { mode: 0o700 });
+    chmodSync(guardScript, 0o700);
+    const hooks = {
+      [mode.hookName]: {
+        PreToolUse: [
+          {
+            matcher: ".*",
+            hooks: [
+              {
+                type: "command",
+                command: formatHookCommand(process.execPath, guardScript),
+                timeout: 10,
+              },
+            ],
+          },
+        ],
+      },
+    };
+    writeFileSync(join(overlayConfig, "hooks.json"), `${JSON.stringify(hooks, null, 2)}\n`, { mode: 0o600 });
+  } else {
+    writeFileSync(join(overlayConfig, "hooks.json"), "{}\n", { mode: 0o600 });
+  }
 
-  const settings = mode.buildSettings({ mcpDirReal, brainDirReal });
+  const usageCapture =
+    options.captureUsage && process.platform !== "win32"
+      ? setupAntigravityStatusLineCapture(root, env)
+      : undefined;
+  const baseSettings = mode.buildSettings({ mcpDirReal, brainDirReal });
+  const settings = usageCapture ? { ...baseSettings, statusLine: usageCapture.statusLine } : baseSettings;
   const settingsJson = `${JSON.stringify(settings, null, 2)}\n`;
   const settingsPath = join(root, "settings.json");
   writeFileSync(settingsPath, settingsJson, { mode: 0o600 });
@@ -599,12 +801,122 @@ function prepareAntigravityOverlay(
       HOME: overlayHome,
       ...(env.ANTIGRAVITY_HOME !== undefined ? { ANTIGRAVITY_HOME: overlayAppDir } : {}),
       ...(env.AGY_HOME !== undefined ? { AGY_HOME: overlayAppDir } : {}),
+      ...(usageCapture ? usageCapture.commandEnv : {}),
     },
+    ...(usageCapture ? { readUsageTrace: usageCapture.read } : {}),
     cleanup,
   };
 }
 
-export function prepareAntigravityToolFreeRuntime(env: Env, cwd?: string): PreparedMcpRuntime {
+export function prepareAntigravityReadOnlyRuntime(
+  env: Env,
+  cwd?: string,
+  addDirs?: readonly string[],
+  options: AntigravityOverlayOptions = {},
+): PreparedMcpRuntime {
+  const root = mkdtempSync(join(tmpdir(), "headless-readonly-antigravity-"));
+  const cleanup = (): void => {
+    try {
+      rmSync(root, { recursive: true, force: true });
+    } catch {
+      // Cleanup failure must not mask the agent's result.
+    }
+  };
+  try {
+    const baseDir = cwd ?? process.cwd();
+    const resolveReal = (dir: string): string => canonicalProspectivePath(resolve(baseDir, dir));
+    const workDirReal = resolveReal(baseDir);
+    const allowedRoots = Array.from(new Set([workDirReal, ...(addDirs ?? []).map(resolveReal)]));
+    return prepareAntigravityOverlay(
+      root,
+      env,
+      cwd,
+      {
+        hookName: "headless-read-only",
+        guardFilename: "read-only-guard.mjs",
+        mcpServers: {},
+        buildGuard: ({ brainDirReal }) =>
+          renderAntigravityReadOnlyGuardScript(allowedRoots, brainDirReal, workDirReal),
+        buildSettings: ({ brainDirReal }) => buildAntigravityReadOnlySettings(allowedRoots, brainDirReal),
+      },
+      cleanup,
+      options,
+    );
+  } catch (error) {
+    cleanup();
+    throw error;
+  }
+}
+
+export function prepareAntigravityIsolatedRuntime(
+  env: Env,
+  cwd?: string,
+  options: Pick<AntigravityOverlayOptions, "captureUsage"> = {},
+): PreparedMcpRuntime {
+  const root = mkdtempSync(join(tmpdir(), "headless-isolated-antigravity-"));
+  const cleanup = (): void => {
+    try {
+      rmSync(root, { recursive: true, force: true });
+    } catch {
+      // Cleanup failure must not mask the agent's result.
+    }
+  };
+  try {
+    return prepareAntigravityOverlay(
+      root,
+      env,
+      cwd,
+      {
+        mcpServers: {},
+        buildSettings: () => ({}),
+      },
+      cleanup,
+      { captureUsage: options.captureUsage, sessionState: "ephemeral" },
+    );
+  } catch (error) {
+    cleanup();
+    throw error;
+  }
+}
+
+export function prepareCodexIsolatedRuntime(env: Env, cwd?: string): PreparedMcpRuntime {
+  const root = mkdtempSync(join(tmpdir(), "headless-isolated-codex-"));
+  const cleanup = (): void => {
+    try {
+      rmSync(root, { recursive: true, force: true });
+    } catch {
+      // Cleanup failure must not mask the agent's result.
+    }
+  };
+  try {
+    const codexHome = join(root, "codex-home");
+    mkdirSync(codexHome, { recursive: true, mode: 0o700 });
+    const baseDir = cwd ?? process.cwd();
+    const realCodexHome = nonEmptyPath(env.CODEX_HOME)
+      ? resolve(baseDir, env.CODEX_HOME!)
+      : env.HOME
+        ? resolve(baseDir, env.HOME, ".codex")
+        : undefined;
+    if (realCodexHome && existsSync(realCodexHome)) {
+      copyAllowlistedFiles(realCodexHome, codexHome, ["auth.json", "credentials.json"]);
+    }
+    writeFileSync(join(codexHome, "config.toml"), "", { mode: 0o600 });
+    return {
+      patch: {},
+      commandEnv: { CODEX_HOME: codexHome },
+      cleanup,
+    };
+  } catch (error) {
+    cleanup();
+    throw error;
+  }
+}
+
+export function prepareAntigravityToolFreeRuntime(
+  env: Env,
+  cwd?: string,
+  options: Pick<AntigravityOverlayOptions, "captureUsage"> = {},
+): PreparedMcpRuntime {
   const root = mkdtempSync(join(tmpdir(), "headless-none-antigravity-"));
   const cleanup = (): void => {
     try {
@@ -626,6 +938,7 @@ export function prepareAntigravityToolFreeRuntime(env: Env, cwd?: string): Prepa
         buildSettings: () => buildAntigravityToolFreeSettings(),
       },
       cleanup,
+      { captureUsage: options.captureUsage, sessionState: "ephemeral" },
     );
   } catch (error) {
     cleanup();
@@ -638,6 +951,7 @@ export function prepareMcpRuntime(
   config: McpConfig,
   env: Env,
   cwd?: string,
+  options: Pick<AntigravityOverlayOptions, "captureUsage"> = {},
 ): PreparedMcpRuntime {
   const root = mkdtempSync(join(tmpdir(), `headless-mcp-${agent}-`));
   const cleanup = (): void => {
@@ -708,6 +1022,7 @@ export function prepareMcpRuntime(
           buildSettings: ({ mcpDirReal, brainDirReal }) => buildAntigravitySettings(config, mcpDirReal, brainDirReal),
         },
         cleanup,
+        { captureUsage: options.captureUsage, sessionState: "ephemeral" },
       );
     }
 

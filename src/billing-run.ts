@@ -51,6 +51,10 @@ const terminated = new Set([124, 129, 130, 131, 137, 143, 149]);
 const continuation = "Continue from where you left off. Your previous turn was interrupted by a subscription usage limit. Preserve completed work and do not repeat completed commands.";
 
 /** Capacity retries and one billing transition share a deadline and native transcript. */
+function canResumeBillingSession(options: BuildOptions): boolean {
+  return !(options.isolated || options.allow === "none" || options.allow === "mcp");
+}
+
 export async function runWithBilling(input: BillingRunOptions): Promise<BillingRunResult> {
   const now = input.now ?? Date.now;
   const capacityLimit = input.agent === "codex" ? resolveCapacityRetries(input.env) : 0;
@@ -104,7 +108,7 @@ export async function runWithBilling(input: BillingRunOptions): Promise<BillingR
         error = `model capacity retries exhausted (${capacityRetries} retries)`;
         break;
       }
-      const resumeId = nativeSessionId ?? options.sessionId;
+      const resumeId = canResumeBillingSession(options) ? (nativeSessionId ?? options.sessionId) : undefined;
       if (hasWork && !resumeId) {
         error = "capacity retry cannot safely resume partial work: native session ID unavailable";
         break;
@@ -143,7 +147,7 @@ export async function runWithBilling(input: BillingRunOptions): Promise<BillingR
       result = { ...result, code: 124 };
       break;
     }
-    const resumeId = nativeSessionId ?? options.sessionId;
+    const resumeId = canResumeBillingSession(options) ? (nativeSessionId ?? options.sessionId) : undefined;
     if (hasWork && !resumeId) {
       result = { ...result, code: 78 };
       error = "billing fallback cannot safely resume partial work: native session ID unavailable";

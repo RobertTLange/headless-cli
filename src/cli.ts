@@ -42,15 +42,20 @@ import {
   listAgents,
   OutputSchemaError,
   readOutputSchema,
+  supportsAddDir,
   supportsAllowMcp,
   supportsAllowNone,
+  supportsIsolated,
   supportsOutputSchema,
   waitTierForAgent,
 } from "./agents.js";
 import { prepareAntigravityUsageCapture, type AntigravityUsageCapture } from "./antigravity-usage.js";
 import {
   McpConfigError,
+  prepareAntigravityIsolatedRuntime,
+  prepareAntigravityReadOnlyRuntime,
   prepareAntigravityToolFreeRuntime,
+  prepareCodexIsolatedRuntime,
   prepareMcpRuntime,
   readMcpConfig,
   type McpConfig,
@@ -237,6 +242,8 @@ interface ParsedArgs {
   acpRegistryFile?: string;
   acpRegistryUrl?: string;
   workDir?: string;
+  addDirs: string[];
+  isolated: boolean;
   execWrapper?: string;
   tmuxName?: string;
   sessionAlias?: string;
@@ -359,6 +366,8 @@ function usage(): string {
     "  --prompt, -p <text>   Prompt text.",
     "  --prompt-file <path>  Read prompt from a file.",
     "  --work-dir, -C <path> Run from this directory.",
+    "  --add-dir <path>      Additional accessible directory (repeatable; antigravity, claude, codex, gemini).",
+    "  --isolated            Run with an ephemeral isolated profile (no user rules, skills, MCPs, or shared server).",
     "  --exec-wrapper <cmd> Wrap local agent execution (e.g. bwrap, firejail, or script).",
     "  --docker             Run the agent inside Docker; use --session for durable turns.",
     "  --docker-image <img> Docker image. Defaults to ghcr.io/roberttlange/headless:latest.",
@@ -426,6 +435,8 @@ function parseArgs(argv: string[]): ParsedArgs {
     cronForce: false,
     dependsOn: [],
     teamSpecs: [],
+    addDirs: [],
+    isolated: false,
     docker: false,
     dockerArgs: [],
     dockerEnv: [],
@@ -583,6 +594,12 @@ function parseArgs(argv: string[]): ParsedArgs {
       case "--work-dir":
       case "-C":
         parsed.workDir = takeValue(args, arg);
+        break;
+      case "--add-dir":
+        parsed.addDirs.push(takeValue(args, arg));
+        break;
+      case "--isolated":
+        parsed.isolated = true;
         break;
       case "--exec-wrapper":
         parsed.execWrapper = takeValue(args, arg);
@@ -880,6 +897,7 @@ function requestsSdkOutput(argv: string[]): boolean {
     "--team",
     "--work-dir",
     "-C",
+    "--add-dir",
     "--exec-wrapper",
     "--docker-image",
     "--docker-arg",
@@ -3372,6 +3390,12 @@ function validateCronCliOptions(parsed: ParsedArgs): void {
   if (parsed.allow === "mcp" || parsed.mcpConfig !== undefined) {
     throw new CliError(allowMcpScopeMessage);
   }
+  if (parsed.isolated) {
+    throw new CliError("--isolated cannot be scheduled");
+  }
+  if (parsed.addDirs.length > 0) {
+    throw new CliError("--add-dir cannot be scheduled");
+  }
   if (parsed.systemPromptFile !== undefined || parsed.maxTurns !== undefined) {
     throw new CliError("--system-prompt-file and --max-turns cannot be scheduled");
   }
@@ -3730,8 +3754,14 @@ async function executeStoredNode(
           execWrapper,
         )
       : undefined;
-  const command = wrapCommandWithExecWrapper(
-    withRunEnvironment(
+  let readOnlyRuntime: PreparedMcpRuntime | undefined;
+  if (node.agent === "antigravity" && allow === "read-only") {
+    readOnlyRuntime = prepareAntigravityReadOnlyRuntime(env, node.workDir, undefined, {
+      sessionState: sessionPlan ? "preserve" : "ephemeral",
+    });
+  }
+  try {
+    const built = withRunEnvironment(
       buildAgentCommand(
         node.agent,
         applySessionPlan(
@@ -3741,31 +3771,38 @@ async function executeStoredNode(
             model: defaults.model,
             profile: node.profile,
             allow,
+            mcpRuntime: readOnlyRuntime?.patch,
             fast: node.fast,
             reasoningEffort: defaults.reasoningEffort,
             timeoutSeconds: config.general.timeoutSeconds,
           },
           sessionPlan,
         ),
-        env,
+        readOnlyRuntime ? { ...env, ...readOnlyRuntime.commandEnv } : env,
       ),
       node.runId,
       node.nodeId,
-    ),
-    execWrapper,
-  );
-  appendRunInvocationLog(env, node.runId, node.nodeId, "run message");
-  const result = await executeCommand(node.agent, command, node.workDir, env, stderr, {
-    stdout,
-    stdoutHandling,
-    stdoutLog: runStdoutLogger(env, node.runId, node.nodeId),
-    stderr: runStderrLogger(env, node.runId, node.nodeId),
-    timeoutSeconds: config.general.timeoutSeconds,
-  });
-  if (result.code === 0 && sessionPlan) {
-    await persistSessionPlan(node.agent, sessionPlan, result.stdout, node.workDir, env);
+    );
+    const command = wrapCommandWithExecWrapper(
+      readOnlyRuntime ? { ...built, env: { ...(built.env ?? {}), ...readOnlyRuntime.commandEnv } } : built,
+      execWrapper,
+    );
+    appendRunInvocationLog(env, node.runId, node.nodeId, "run message");
+    const result = await executeCommand(node.agent, command, node.workDir, env, stderr, {
+      stdout,
+      stdoutHandling,
+      stdoutLog: runStdoutLogger(env, node.runId, node.nodeId),
+      stderr: runStderrLogger(env, node.runId, node.nodeId),
+      timeoutSeconds: config.general.timeoutSeconds,
+      cleanupBeforeParentSignalExit: readOnlyRuntime ? () => readOnlyRuntime.cleanup() : undefined,
+    });
+    if (result.code === 0 && sessionPlan) {
+      await persistSessionPlan(node.agent, sessionPlan, result.stdout, node.workDir, env);
+    }
+    return result;
+  } finally {
+    readOnlyRuntime?.cleanup();
   }
-  return result;
 }
 
 export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number> {
@@ -4013,6 +4050,18 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
       (parsed.attach || parsed.rename || parsed.send || parsed.check || parsed.list || parsed.showConfig || parsed.dockerCommand || parsed.runCommand)
     ) {
       throw new CliError(allowMcpScopeMessage);
+    }
+    if (
+      parsed.isolated &&
+      (parsed.attach || parsed.rename || parsed.send || parsed.check || parsed.list || parsed.showConfig || parsed.dockerCommand || parsed.runCommand)
+    ) {
+      throw new CliError("--isolated can only be used with one-shot antigravity, claude, or codex runs");
+    }
+    if (
+      parsed.addDirs.length > 0 &&
+      (parsed.attach || parsed.rename || parsed.send || parsed.check || parsed.list || parsed.showConfig || parsed.dockerCommand || parsed.runCommand)
+    ) {
+      throw new CliError("--add-dir can only be used with one-shot antigravity, claude, codex, or gemini runs");
     }
     if (parsed.runCommand) {
       if (parsed.sdkFormat && parsed.runCommand !== "list" && parsed.runCommand !== "view") {
@@ -4586,6 +4635,44 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
     validateAllowNone(parsed, allow, profile);
     const mcpConfig = resolveMcpConfig(parsed, allow, profile);
     const outputSchema = resolveOutputSchema(parsed);
+    const resolvedAddDirs = parsed.addDirs.map((dir) => resolve(cwd ?? process.cwd(), dir));
+    if (resolvedAddDirs.length > 0) {
+      if (!supportsAddDir(parsed.agent)) {
+        throw new CliError("--add-dir is supported only by antigravity, claude, codex, and gemini");
+      }
+      if (allow === "none" || allow === "mcp") {
+        throw new CliError("--add-dir cannot be used with --allow none or --allow mcp");
+      }
+      if (parsed.tmux) {
+        throw new CliError("--add-dir cannot be used with --tmux");
+      }
+      if (parsed.docker || parsed.modal) {
+        throw new CliError("--add-dir cannot be used with --docker or --modal");
+      }
+    }
+    if (parsed.isolated) {
+      if (!supportsIsolated(parsed.agent)) {
+        throw new CliError("--isolated is supported only by antigravity, claude, and codex");
+      }
+      if (parsed.tmux) {
+        throw new CliError("--isolated cannot be used with --tmux");
+      }
+      if (parsed.docker || parsed.modal) {
+        throw new CliError("--isolated cannot be used with --docker or --modal");
+      }
+      if (parsed.sessionAlias) {
+        throw new CliError("--isolated cannot be used with --session");
+      }
+      if (parsed.runId !== undefined && coordination === "session") {
+        throw new CliError("--isolated cannot be used with session-coordinated --run; use --coordination oneshot");
+      }
+      if (profile !== undefined) {
+        throw new CliError("--isolated cannot be used with --profile");
+      }
+    }
+    if (allow === "read-only" && parsed.agent === "antigravity" && (parsed.docker || parsed.modal)) {
+      throw new CliError("antigravity --allow read-only cannot be used with --docker or --modal");
+    }
     const team = parsed.teamSpecs.length > 0 ? expandTeamSpecs(parsed.agent, parsed.teamSpecs) : [];
     if (parsed.runId && parsed.role && coordination === "session" && team.some((teamNode) => teamNode.agent === "sakana")) {
       throw new CliError("sakana run nodes do not support session coordination; use --coordination oneshot or --coordination tmux");
@@ -5011,7 +5098,10 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
     const nativeOptions = applySessionPlan({
       prompt: composedPrompt,
       promptFile: parsed.role || parsed.runId || (systemPrompt !== undefined && parsed.agent !== "claude") ? undefined : prompt.promptFile,
-      workDir: cwd ?? process.cwd(), model: configuredDefaults.model, profile: effectiveProfile,
+      workDir: cwd ?? process.cwd(),
+      addDirs: resolvedAddDirs.length > 0 ? resolvedAddDirs : undefined,
+      isolated: parsed.isolated || undefined,
+      model: configuredDefaults.model, profile: effectiveProfile,
       allow,
       mcpConfigFile: mcpConfig?.file,
       mcpConfig: mcpConfig?.config,
@@ -5128,48 +5218,79 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
       waitingSpinner?.clear();
       stderr(text);
     };
-    statusReporter?.start();
-    waitingSpinner?.start();
     let result: ExecuteResult | undefined;
     let billingResult: BillingRunResult | undefined;
     const piCompletion = parsed.agent === "pi" ? new PiCompletionObserver() : undefined;
     let antigravityUsageTrace = "";
     let antigravityUsageCapture: AntigravityUsageCapture | undefined;
-    if (mcpConfig) {
-      try {
-        mcpRuntime = prepareMcpRuntime(parsed.agent, mcpConfig.config, env, cwd);
-        command = buildAttemptCommand(initialBilling.env, nativeOptions);
-      } catch (error) {
-        throw toCliError(error);
-      }
-    } else if (allow === "none" && parsed.agent === "antigravity") {
-      try {
-        mcpRuntime = prepareAntigravityToolFreeRuntime(env, cwd);
-        command = buildAttemptCommand(initialBilling.env, nativeOptions);
-      } catch (error) {
-        throw toCliError(error);
-      }
-    }
-    if (parsed.agent === "antigravity" && parsed.usage && !parsed.docker && !parsed.modal && !mcpRuntime) {
-      try {
-        antigravityUsageCapture = prepareAntigravityUsageCapture(env, cwd);
-        if (antigravityUsageCapture) {
-          command = {
-            ...command,
-            env: { ...(command.env ?? {}), ...antigravityUsageCapture.commandEnv },
-          };
-        }
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        displayStderr(`headless: could not prepare Antigravity usage capture: ${message}\n`);
-      }
-    }
     const cleanupRunOverlays = (): void => {
       antigravityUsageCapture?.cleanup();
       mcpRuntime?.cleanup();
     };
     try {
       try {
+        const captureAntigravityUsage = parsed.agent === "antigravity" && parsed.usage && !parsed.docker && !parsed.modal;
+        if (mcpConfig) {
+          try {
+            mcpRuntime = prepareMcpRuntime(parsed.agent, mcpConfig.config, env, cwd, {
+              captureUsage: captureAntigravityUsage,
+            });
+            command = buildAttemptCommand(initialBilling.env, nativeOptions);
+          } catch (error) {
+            throw toCliError(error);
+          }
+        } else if (allow === "none" && parsed.agent === "antigravity") {
+          try {
+            mcpRuntime = prepareAntigravityToolFreeRuntime(env, cwd, {
+              captureUsage: captureAntigravityUsage,
+            });
+            command = buildAttemptCommand(initialBilling.env, nativeOptions);
+          } catch (error) {
+            throw toCliError(error);
+          }
+        } else if (allow === "read-only" && parsed.agent === "antigravity" && !parsed.docker && !parsed.modal) {
+          try {
+            mcpRuntime = prepareAntigravityReadOnlyRuntime(env, cwd, nativeOptions.addDirs, {
+              captureUsage: captureAntigravityUsage,
+              sessionState: sessionPlan && !parsed.isolated ? "preserve" : "ephemeral",
+            });
+            command = buildAttemptCommand(initialBilling.env, nativeOptions);
+          } catch (error) {
+            throw toCliError(error);
+          }
+        } else if (parsed.isolated && parsed.agent === "antigravity" && !parsed.docker && !parsed.modal) {
+          try {
+            mcpRuntime = prepareAntigravityIsolatedRuntime(env, cwd, {
+              captureUsage: captureAntigravityUsage,
+            });
+            command = buildAttemptCommand(initialBilling.env, nativeOptions);
+          } catch (error) {
+            throw toCliError(error);
+          }
+        } else if (parsed.isolated && parsed.agent === "codex" && !parsed.docker && !parsed.modal) {
+          try {
+            mcpRuntime = prepareCodexIsolatedRuntime(env, cwd);
+            command = buildAttemptCommand(initialBilling.env, nativeOptions);
+          } catch (error) {
+            throw toCliError(error);
+          }
+        }
+        if (captureAntigravityUsage && !mcpRuntime) {
+          try {
+            antigravityUsageCapture = prepareAntigravityUsageCapture(env, cwd);
+            if (antigravityUsageCapture) {
+              command = {
+                ...command,
+                env: { ...(command.env ?? {}), ...antigravityUsageCapture.commandEnv },
+              };
+            }
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            displayStderr(`headless: could not prepare Antigravity usage capture: ${message}\n`);
+          }
+        }
+        statusReporter?.start();
+        waitingSpinner?.start();
         if (parsed.runId && parsed.role && nodeId) {
           updateNodeStatus(env, parsed.runId, nodeId, "busy");
         }
@@ -5282,7 +5403,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
       } finally {
         piCompletion?.end();
         waitingSpinner?.stop();
-        antigravityUsageTrace = antigravityUsageCapture?.read() ?? "";
+        antigravityUsageTrace = antigravityUsageCapture?.read() || mcpRuntime?.readUsageTrace?.() || "";
         cleanupRunOverlays();
       }
 
