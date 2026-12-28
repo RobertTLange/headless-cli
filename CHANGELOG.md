@@ -2,6 +2,7 @@
 
 ## TBD
 
+- With `--allow read-only`, Claude Code no longer offers built-in tools that write files or run shell commands.
 - Expanded normalized `--reasoning-effort` / `--effort` levels across the CLI, config, and Python SDK from `low|medium|high|xhigh` to `none|minimal|low|medium|high|xhigh|max|ultra`: forwards natively to Antigravity, Claude, Codex, OpenCode (v1 `--variant` and v2 `#variant`), and Sakana Code without silent downgrades; maps `none` to `--thinking off` for Pi; encodes parameterized Cursor models with `[effort=<level>]` while preserving legacy variant mappings, `-max`/`-ultra` model names, and explicit inline `[...,effort=...]` parameters; prefers exact model pricing over stripped fallbacks during usage lookups; warns when `acp` ignores reasoning effort; and updates stale Antigravity/OpenCode v2 reasoning-effort docs (#42, supersedes #27).
 - Fixed OpenCode usage and `--print-command --json` identity reporting to derive `provider` and `model` from the configured `provider/model[#variant]` spec instead of hardcoding `openai`, preserving nested model IDs such as `openrouter/anthropic/...` (#37, #41).
 - Hardened OpenCode version detection to fail closed with an actionable `HEADLESS_OPENCODE_VERSION=1|2` error when an installed binary fails, times out (5s), or prints unparseable `--version` output, and exposed `opencodeVersion` in `--print-command --json` (#37, #41).

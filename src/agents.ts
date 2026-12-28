@@ -176,7 +176,7 @@ function withClaudeAllow(args: string[], allow: AllowMode | undefined): string[]
     return [...args, ...claudeNoToolsArgs];
   }
   if (allow === "read-only") {
-    return [...args, "--allowedTools", claudeReadOnlyTools];
+    return [...args, "--tools", claudeReadOnlyTools, "--allowedTools", claudeReadOnlyTools, "--permission-mode", "dontAsk"];
   }
   return allow === "yolo" || allow === undefined ? [...args, "--dangerously-skip-permissions"] : args;
 }
