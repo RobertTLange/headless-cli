@@ -79,7 +79,7 @@ test("builds read-only commands for supported agents", () => {
 
   assert.deepEqual(buildAgentCommand("antigravity", { prompt: "hello", allow: "read-only", workDir: "/work" }, {}), {
     command: "agy",
-    args: ["-p", "hello", "--output-format", "stream-json", "--mode", "plan", "--sandbox"],
+    args: ["-p", "hello", "--output-format", "stream-json", "--no-server", "--disable-slash-commands", "--sandbox"],
   });
 
   assert.deepEqual(buildAgentCommand("opencode", { prompt: "hello", allow: "read-only" }, {}), {

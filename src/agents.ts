@@ -51,6 +51,15 @@ const claudeNoToolsArgs = [
   "--no-chrome",
   "--no-session-persistence",
 ];
+const codexIsolatedDisabledFeatures = [
+  "hooks",
+  "plugins",
+  "apps",
+  "memories",
+  "skill_search",
+  "skill_mcp_dependency_install",
+  "remote_plugin",
+];
 const codexMcpDisabledFeatures = [
   "hooks",
   "shell_tool",
@@ -185,10 +194,15 @@ function withClaudeEffort(args: string[], effort: ReasoningEffort | undefined): 
   return effort ? [...args, "--effort", effort] : args;
 }
 
-function withClaudeSettings(args: string[], fast: boolean | undefined, allow: AllowMode | undefined): string[] {
+function withClaudeSettings(
+  args: string[],
+  options: { fast?: boolean; allow?: AllowMode; isolated?: boolean },
+): string[] {
   const settings: Record<string, boolean> = {};
-  if (fast !== undefined) settings.fastMode = fast;
-  if (allow === "none" || allow === "mcp") settings.autoMemoryEnabled = false;
+  if (options.fast !== undefined) settings.fastMode = options.fast;
+  if (options.allow === "none" || options.allow === "mcp" || options.isolated) {
+    settings.autoMemoryEnabled = false;
+  }
   if (Object.keys(settings).length === 0) return args;
   return [...args, "--settings", JSON.stringify(settings)];
 }
@@ -431,10 +445,14 @@ function withAntigravityEffort(args: string[], effort: ReasoningEffort | undefin
 
 function withAntigravityAllow(
   args: string[],
-  allow: AllowMode | undefined,
-  settingsFile?: string,
-  isolated?: boolean,
+  options: {
+    allow?: AllowMode;
+    settingsFile?: string;
+    isolated?: boolean;
+    mode?: "oneshot" | "interactive";
+  },
 ): string[] {
+  const { allow, settingsFile, isolated, mode = "oneshot" } = options;
   if (allow === "none" || allow === "mcp") {
     return [
       ...args,
@@ -445,15 +463,15 @@ function withAntigravityAllow(
     ];
   }
   if (allow === "read-only") {
-    if (settingsFile) {
-      return [...args, "--no-server", "--disable-slash-commands", "--sandbox", "--settings", settingsFile];
+    if (mode === "interactive") {
+      return [...args, "--mode", "plan", "--sandbox"];
     }
     return [
       ...args,
-      "--mode",
-      "plan",
+      "--no-server",
+      "--disable-slash-commands",
       "--sandbox",
-      ...(isolated ? ["--no-server", "--disable-slash-commands"] : []),
+      ...(settingsFile ? ["--settings", settingsFile] : []),
     ];
   }
   const base = allow === "yolo" || allow === undefined ? [...args, "--dangerously-skip-permissions"] : args;
@@ -481,7 +499,12 @@ function buildAntigravity(options: BuildOptions, env: Env): BuiltCommand {
   }
   args.push(...withAddDirs([], "--add-dir", options.addDirs));
   args.push(
-    ...withAntigravityAllow([], options.allow, options.mcpRuntime?.antigravitySettingsFile, options.isolated),
+    ...withAntigravityAllow([], {
+      allow: options.allow,
+      settingsFile: options.mcpRuntime?.antigravitySettingsFile,
+      isolated: options.isolated,
+      mode: "oneshot",
+    }),
   );
   const schemaArg = options.outputSchemaFile ?? options.outputSchemaJson;
   if (schemaArg !== undefined) {
@@ -498,7 +521,7 @@ function buildAntigravity(options: BuildOptions, env: Env): BuiltCommand {
 function buildInteractiveAntigravity(options: BuildOptions, env: Env): BuiltCommand {
   const args = withAntigravityAllow(
     withAntigravityEffort(withModel([], options.model), options.reasoningEffort),
-    options.allow,
+    { allow: options.allow, mode: "interactive" },
   );
   if (options.sessionMode === "resume" && options.sessionId) {
     args.push("--conversation", options.sessionId);
@@ -699,7 +722,11 @@ function buildClaudeCommand(
 }
 
 function buildClaude(options: BuildOptions, env: Env): BuiltCommand {
-  const args = withClaudeSettings(withClaudeModel([], options.model ?? defaultClaudeModel), options.fast, options.allow);
+  const args = withClaudeSettings(withClaudeModel([], options.model ?? defaultClaudeModel), {
+    fast: options.fast,
+    allow: options.allow,
+    isolated: options.isolated,
+  });
   args.push("-p");
   if (options.sessionMode === "resume" && options.sessionId) {
     args.push("--resume", options.sessionId);
@@ -712,7 +739,14 @@ function buildClaude(options: BuildOptions, env: Env): BuiltCommand {
     ...withClaudeAllow([], options.allow, options),
     ...withAddDirs([], "--add-dir", options.addDirs),
     ...(options.isolated && options.allow !== "none" && options.allow !== "mcp"
-      ? ["--disable-slash-commands", "--setting-sources", "", "--no-chrome", "--no-session-persistence"]
+      ? [
+          "--strict-mcp-config",
+          "--disable-slash-commands",
+          "--setting-sources",
+          "",
+          "--no-chrome",
+          "--no-session-persistence",
+        ]
       : []),
     ...(options.maxTurns !== undefined ? ["--max-turns", String(options.maxTurns)] : []),
     ...(options.systemPrompt !== undefined ? ["--system-prompt", options.systemPrompt] : []),
@@ -745,10 +779,14 @@ function buildCodex(options: BuildOptions, env: Env): BuiltCommand {
   const args = [
     ...(options.allow === "none" || options.allow === "mcp"
       ? ["--no-daemon", "--sandbox", "read-only", "--ask-for-approval", "never"]
-      : options.allow === "read-only"
-        ? ["--sandbox", "read-only", "--ask-for-approval", "never", "--search"]
-        : ["--dangerously-bypass-approvals-and-sandbox"]),
+      : [
+          ...(options.isolated ? ["--no-daemon"] : []),
+          ...(options.allow === "read-only"
+            ? ["--sandbox", "read-only", "--ask-for-approval", "never", "--search"]
+            : ["--dangerously-bypass-approvals-and-sandbox"]),
+        ]),
     ...(options.profile ? ["--profile", options.profile] : []),
+    ...withAddDirs([], "--add-dir", options.addDirs),
     "exec",
     ...(options.sessionMode === "resume" && options.sessionId ? ["resume"] : []),
     ...(options.allow === "mcp" ? ["--no-subagents"] : []),
@@ -757,7 +795,6 @@ function buildCodex(options: BuildOptions, env: Env): BuiltCommand {
     ...(options.reasoningEffort ? ["-c", `model_reasoning_effort="${options.reasoningEffort}"`] : []),
     "--json",
     "--skip-git-repo-check",
-    ...withAddDirs([], "--add-dir", options.addDirs),
     ...(options.allow === "none"
       ? codexNoToolsArgs
       : options.allow === "mcp"
@@ -767,7 +804,14 @@ function buildCodex(options: BuildOptions, env: Env): BuiltCommand {
             ...codexMcpDisabledFeatures.flatMap((feature) => ["--disable", feature]),
           ]
         : options.isolated
-          ? ["--ephemeral", "--ignore-user-config", "--ignore-rules", "-c", "project_doc_max_bytes=0"]
+          ? [
+              "--ephemeral",
+              "--ignore-user-config",
+              "--ignore-rules",
+              "-c",
+              "project_doc_max_bytes=0",
+              ...codexIsolatedDisabledFeatures.flatMap((feature) => ["--disable", feature]),
+            ]
           : []),
     ...(options.outputSchemaFile ? ["--output-schema", options.outputSchemaFile] : []),
   ];
@@ -1125,7 +1169,10 @@ const harnesses: Record<AgentName, AgentHarness> = {
     seedPaths: [".claude.json", ".claude/settings.json", ".claude/.credentials.json", ".claude/auth.json"],
     buildCommand: buildClaude,
     buildInteractiveCommand: (options, env) => {
-      const args = withClaudeSettings(withClaudeModel([], options.model ?? defaultClaudeModel), options.fast, options.allow);
+      const args = withClaudeSettings(withClaudeModel([], options.model ?? defaultClaudeModel), {
+        fast: options.fast,
+        allow: options.allow,
+      });
       if (options.sessionMode === "new" && options.sessionId) {
         args.push("--session-id", options.sessionId);
       }
@@ -1297,6 +1344,9 @@ function validateToolFreeOptions(name: AgentName, options: BuildOptions): void {
   if (options.addDirs && options.addDirs.length > 0 && !supportsAddDir(name)) {
     throw new Error(`--add-dir is supported only by ${formatList(addDirAgents)}`);
   }
+  if (options.addDirs && options.addDirs.length > 0 && (options.allow === "none" || options.allow === "mcp")) {
+    throw new Error("--add-dir cannot be used with --allow none or --allow mcp");
+  }
   if (options.isolated && !supportsIsolated(name)) {
     throw new Error(`--isolated is supported only by ${formatList(isolatedAgents)}`);
   }
@@ -1373,6 +1423,12 @@ export function buildInteractiveAgentCommand(
   env: Env = process.env,
 ): BuiltCommand {
   validateProfileAgent(name, options.profile);
+  if (options.addDirs && options.addDirs.length > 0) {
+    throw new Error("--add-dir cannot be used with --tmux");
+  }
+  if (options.isolated) {
+    throw new Error("--isolated cannot be used with --tmux");
+  }
   if (options.allow === "none") {
     throw new Error("--allow none cannot be used with --tmux");
   }

@@ -131,6 +131,62 @@ function nonEmptyPath(value: string | undefined): string | undefined {
   return value?.trim() ? value : undefined;
 }
 
+export interface AntigravityStatusLineCapture {
+  statusLine: StatusLineConfig;
+  commandEnv: Env;
+  read(): string;
+}
+
+export function setupAntigravityStatusLineCapture(
+  root: string,
+  env: Env,
+  originalStatusLine?: StatusLineConfig,
+): AntigravityStatusLineCapture {
+  const capturePath = join(root, "usage.jsonl");
+  const scriptPath = join(root, "capture.mjs");
+  const statusCommandPath = join(root, "status-command");
+  const statusEnvironmentPath = join(root, "status-environment.json");
+  const originalCommand =
+    originalStatusLine?.type === "command" && originalStatusLine.enabled !== false
+      ? originalStatusLine.command?.trim()
+      : undefined;
+
+  writeFileSync(capturePath, "", { mode: 0o600 });
+  writeFileSync(statusCommandPath, originalCommand ?? "", { mode: 0o600 });
+  writeFileSync(
+    statusEnvironmentPath,
+    JSON.stringify({
+      HOME: env.HOME ?? null,
+      ANTIGRAVITY_HOME: env.ANTIGRAVITY_HOME ?? null,
+      AGY_HOME: env.AGY_HOME ?? null,
+      HEADLESS_ANTIGRAVITY_USAGE_FILE: env.HEADLESS_ANTIGRAVITY_USAGE_FILE ?? null,
+    }),
+    { mode: 0o600 },
+  );
+  writeFileSync(scriptPath, captureScript, { mode: 0o700 });
+  chmodSync(scriptPath, 0o700);
+
+  return {
+    statusLine: {
+      ...originalStatusLine,
+      type: "command",
+      command: quoteArg(scriptPath),
+      enabled: true,
+    },
+    commandEnv: {
+      HEADLESS_ANTIGRAVITY_USAGE_FILE: capturePath,
+      HEADLESS_ANTIGRAVITY_STATUS_COMMAND: undefined,
+    },
+    read: () => {
+      try {
+        return readFileSync(capturePath, "utf8");
+      } catch {
+        return "";
+      }
+    },
+  };
+}
+
 export function prepareAntigravityUsageCapture(env: Env, cwd?: string): AntigravityUsageCapture | undefined {
   if (process.platform === "win32") return undefined;
   if (!env.HOME) return undefined;
@@ -149,10 +205,6 @@ export function prepareAntigravityUsageCapture(env: Env, cwd?: string): Antigrav
     const overlayAppDir = configuredAppDir
       ? join(root, "antigravity-profile")
       : join(overlayGeminiDir, "antigravity-cli");
-    const capturePath = join(root, "usage.jsonl");
-    const scriptPath = join(root, "capture.mjs");
-    const statusCommandPath = join(root, "status-command");
-    const statusEnvironmentPath = join(root, "status-environment.json");
 
     for (const stateRoot of ["brain", "cache"]) {
       mkdirSync(join(realAppDir, stateRoot), { recursive: true, mode: 0o700 });
@@ -164,41 +216,11 @@ export function prepareAntigravityUsageCapture(env: Env, cwd?: string): Antigrav
 
     const settingsPath = join(realAppDir, "settings.json");
     const settings = readSettings(settingsPath);
-    const originalStatusLine = settings.statusLine;
-    const originalCommand =
-      originalStatusLine?.type === "command" && originalStatusLine.enabled !== false
-        ? originalStatusLine.command?.trim()
-        : undefined;
+    const statusLineCapture = setupAntigravityStatusLineCapture(root, env, settings.statusLine);
 
-    writeFileSync(capturePath, "", { mode: 0o600 });
-    writeFileSync(statusCommandPath, originalCommand ?? "", { mode: 0o600 });
-    writeFileSync(
-      statusEnvironmentPath,
-      JSON.stringify({
-        HOME: env.HOME ?? null,
-        ANTIGRAVITY_HOME: env.ANTIGRAVITY_HOME ?? null,
-        AGY_HOME: env.AGY_HOME ?? null,
-        HEADLESS_ANTIGRAVITY_USAGE_FILE: env.HEADLESS_ANTIGRAVITY_USAGE_FILE ?? null,
-      }),
-      { mode: 0o600 },
-    );
-    writeFileSync(scriptPath, captureScript, { mode: 0o700 });
-    chmodSync(scriptPath, 0o700);
     writeFileSync(
       join(overlayAppDir, "settings.json"),
-      `${JSON.stringify(
-        {
-          ...settings,
-          statusLine: {
-            ...originalStatusLine,
-            type: "command",
-            command: quoteArg(scriptPath),
-            enabled: true,
-          },
-        },
-        null,
-        2,
-      )}\n`,
+      `${JSON.stringify({ ...settings, statusLine: statusLineCapture.statusLine }, null, 2)}\n`,
       { mode: 0o600 },
     );
 
@@ -207,16 +229,9 @@ export function prepareAntigravityUsageCapture(env: Env, cwd?: string): Antigrav
         HOME: overlayHome,
         ...(env.ANTIGRAVITY_HOME !== undefined ? { ANTIGRAVITY_HOME: overlayAppDir } : {}),
         ...(env.AGY_HOME !== undefined ? { AGY_HOME: overlayAppDir } : {}),
-        HEADLESS_ANTIGRAVITY_USAGE_FILE: capturePath,
-        HEADLESS_ANTIGRAVITY_STATUS_COMMAND: undefined,
+        ...statusLineCapture.commandEnv,
       },
-      read: () => {
-        try {
-          return readFileSync(capturePath, "utf8");
-        } catch {
-          return "";
-        }
-      },
+      read: statusLineCapture.read,
       cleanup: () => {
         try {
           rmSync(root, { force: true, recursive: true });

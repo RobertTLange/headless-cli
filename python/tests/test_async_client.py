@@ -360,3 +360,33 @@ def test_async_run_retries_raw_mode_for_config_default_tmux(
         assert result.sdk is None
 
     asyncio.run(exercise())
+
+
+def test_async_run_forwards_add_dirs_and_isolated(
+    fake_headless: tuple[Path, Path],
+) -> None:
+    binary, record = fake_headless
+    client = AsyncHeadless(binary=binary, env={"FAKE_HEADLESS_RECORD": str(record)})
+
+    async def exercise() -> None:
+        await client.run(
+            "codex",
+            prompt="inspect",
+            allow="read-only",
+            add_dirs=["/tmp/tests", Path("/tmp/rubric")],
+            isolated=True,
+        )
+
+    asyncio.run(exercise())
+    assert read_record(record)["argv"] == [
+        "codex",
+        "--allow",
+        "read-only",
+        "--add-dir",
+        "/tmp/tests",
+        "--add-dir",
+        "/tmp/rubric",
+        "--isolated",
+        "--sdk-format",
+        "json",
+    ]
