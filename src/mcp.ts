@@ -306,7 +306,7 @@ export function renderCodexMcpConfigToml(config: McpConfig): string {
   return lines.join("\n");
 }
 
-function renderAntigravityGuardScript(config: McpConfig, mcpDirReal: string): string {
+function renderAntigravityGuardScript(config: McpConfig, mcpDirReal: string, brainDirReal: string): string {
   const policy = Object.fromEntries(
     Object.entries(config.mcpServers).map(([name, spec]) => [
       name,
@@ -322,6 +322,8 @@ import { resolve, sep } from "node:path";
 
 const POLICY = ${JSON.stringify(policy)};
 const MCP_DIR = ${JSON.stringify(mcpDirReal)};
+const BRAIN_DIR = ${JSON.stringify(brainDirReal)};
+const STEP_OUTPUT_SEGMENT = sep + ".system_generated" + sep + "steps" + sep;
 
 let input = "";
 for await (const chunk of process.stdin) input += chunk;
@@ -372,6 +374,10 @@ if (name === "read_file" || name === "view_file") {
           process.exit(0);
         }
       }
+      if (real.startsWith(BRAIN_DIR + sep) && real.includes(STEP_OUTPUT_SEGMENT)) {
+        console.log(JSON.stringify({ decision: "allow" }));
+        process.exit(0);
+      }
     } catch {
       // Unreadable or non-existent path stays denied.
     }
@@ -382,10 +388,19 @@ console.log(JSON.stringify({ decision: "deny", reason: "Blocked by headless --al
 `;
 }
 
-function buildAntigravitySettings(config: McpConfig, mcpDirReal: string): Record<string, unknown> {
+function buildAntigravitySettings(
+  config: McpConfig,
+  mcpDirReal: string,
+  brainDirReal: string,
+): Record<string, unknown> {
   // MCP tools such as browser_navigate take URL arguments that trigger agy's execute_url/read_url
-  // permission checks. Built-in web/browser tools remain hard-denied below and by PreToolUse.
-  const allow: string[] = ["execute_url(*)", "read_url(*)"];
+  // permission checks, and large MCP outputs are saved to ephemeral brain step files.
+  // Built-in web/browser/host tools remain hard-denied below and by PreToolUse.
+  const allow: string[] = [
+    "execute_url(*)",
+    "read_url(*)",
+    `read_file(${brainDirReal}/**/.system_generated/steps/**)`,
+  ];
   const deny: string[] = [...ANTIGRAVITY_DENIED_RULES];
   for (const [name, spec] of Object.entries(config.mcpServers)) {
     allow.push(`read_file(${mcpDirReal}/${name}/**)`);
@@ -524,6 +539,7 @@ export function prepareMcpRuntime(
       }
       mkdirSync(overlayMcpDir, { recursive: true, mode: 0o700 });
       const mcpDirReal = realpathSync(overlayMcpDir);
+      const brainDirReal = realpathSync(join(overlayAppDir, "brain"));
 
       writeFileSync(
         join(overlayConfig, "mcp_config.json"),
@@ -532,7 +548,7 @@ export function prepareMcpRuntime(
       );
 
       const guardScript = join(root, "mcp-guard.mjs");
-      writeFileSync(guardScript, renderAntigravityGuardScript(config, mcpDirReal), { mode: 0o700 });
+      writeFileSync(guardScript, renderAntigravityGuardScript(config, mcpDirReal, brainDirReal), { mode: 0o700 });
       chmodSync(guardScript, 0o700);
       const hooks = {
         "headless-mcp-only": {
@@ -552,7 +568,7 @@ export function prepareMcpRuntime(
       };
       writeFileSync(join(overlayConfig, "hooks.json"), `${JSON.stringify(hooks, null, 2)}\n`, { mode: 0o600 });
 
-      const settings = buildAntigravitySettings(config, mcpDirReal);
+      const settings = buildAntigravitySettings(config, mcpDirReal, brainDirReal);
       const settingsJson = `${JSON.stringify(settings, null, 2)}\n`;
       const settingsPath = join(root, "settings.json");
       writeFileSync(settingsPath, settingsJson, { mode: 0o600 });

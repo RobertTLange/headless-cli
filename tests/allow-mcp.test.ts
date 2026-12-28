@@ -202,6 +202,9 @@ test("prepareMcpRuntime isolates config and cleans up for all three agents", () 
     const settings = JSON.parse(readFileSync(agyRuntime.patch.antigravitySettingsFile!, "utf8"));
     assert.ok(settings.permissions.allow.includes("execute_url(*)"));
     assert.ok(settings.permissions.allow.includes("read_url(*)"));
+    assert.ok(
+      settings.permissions.allow.some((rule: string) => rule.endsWith("/brain/**/.system_generated/steps/**)")),
+    );
     assert.ok(settings.permissions.allow.includes("mcp(browser/browser_navigate)"));
     assert.ok(settings.permissions.deny.includes("mcp(browser/browser_evaluate)"));
     assert.ok(settings.permissions.deny.includes("run_command(*)"));
