@@ -103,7 +103,7 @@ async function cronAdd(input: CronCommandInput, handlers: CronCommandHandlers): 
   }
   if (input.allow === "none") {
     if (!supportsAllowNone(input.agent)) {
-      throw new Error("--allow none is supported only by claude and codex");
+      throw new Error("--allow none is supported only by claude, codex, and antigravity");
     }
     if (input.docker || input.modal) {
       throw new Error("--allow none cannot be used with --docker or --modal");

@@ -48,7 +48,14 @@ import {
   waitTierForAgent,
 } from "./agents.js";
 import { prepareAntigravityUsageCapture, type AntigravityUsageCapture } from "./antigravity-usage.js";
-import { McpConfigError, prepareMcpRuntime, readMcpConfig, type McpConfig, type PreparedMcpRuntime } from "./mcp.js";
+import {
+  McpConfigError,
+  prepareAntigravityToolFreeRuntime,
+  prepareMcpRuntime,
+  readMcpConfig,
+  type McpConfig,
+  type PreparedMcpRuntime,
+} from "./mcp.js";
 import { BillingError, prepareBillingAttempt, prepareBillingPreview, resolveBillingMode } from "./billing.js";
 import { runWithBilling, type BillingExecutionAttempt, type BillingRunResult } from "./billing-run.js";
 import { resolveCapacityRetries, waitForCapacityRetry } from "./capacity-retry.js";
@@ -334,7 +341,7 @@ function usage(): string {
     "  --no-fast             Disable ambient Fast mode for Codex or Claude.",
     "  --reasoning-effort, --effort <level> Reasoning effort: none, minimal, low, medium, high, xhigh, max, or ultra.",
     "  --billing <auto|subscription|api> Subscription first (default); Claude API uses Bedrock.",
-    "  --allow <mode>        Permission mode: none (no tools; claude/codex), mcp (strict MCP only; claude/codex/antigravity), read-only, or yolo.",
+    "  --allow <mode>        Permission mode: none (no tools; claude/codex/antigravity), mcp (strict MCP only; claude/codex/antigravity), read-only, or yolo.",
     "  --mcp-config <path>   MCP server JSON config for --allow mcp (claude, codex, and antigravity one-shot runs).",
     "  --system-prompt-file <path> System instructions file (native --system-prompt on Claude, prepended elsewhere).",
     "  --max-turns <n>       Maximum agent turns (native --max-turns on Claude).",
@@ -3445,7 +3452,7 @@ function validateAllowNone(parsed: ParsedArgs, allow: AllowMode | undefined, pro
   }
   const agent = parsed.agent;
   if (agent && !supportsAllowNone(agent)) {
-    throw new CliError("--allow none is supported only by claude and codex");
+    throw new CliError("--allow none is supported only by claude, codex, and antigravity");
   }
   if (parsed.tmux) {
     throw new CliError("--allow none cannot be used with --tmux");
@@ -3554,7 +3561,7 @@ function resolveOutputSchema(parsed: ParsedArgs): { file: string; json: string }
 function validateCronAddCliOptions(parsed: ParsedArgs): void {
   // Each scheduled run is validated again, but a job that can never run should not be recorded.
   if (parsed.allow === "none" && parsed.agent && !supportsAllowNone(parsed.agent)) {
-    throw new CliError("--allow none is supported only by claude and codex");
+    throw new CliError("--allow none is supported only by claude, codex, and antigravity");
   }
   if (parsed.allow === "none" && (parsed.docker || parsed.modal)) {
     throw new CliError("--allow none cannot be used with --docker or --modal");
@@ -3976,7 +3983,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
       parsed.allow === "none" &&
       (parsed.attach || parsed.rename || parsed.send || parsed.check || parsed.list || parsed.showConfig || parsed.dockerCommand || parsed.runCommand)
     ) {
-      throw new CliError("--allow none can only be used with one-shot claude or codex runs");
+      throw new CliError("--allow none can only be used with one-shot claude, codex, or antigravity runs");
     }
     if (
       (parsed.allow === "mcp" || parsed.mcpConfig !== undefined) &&
@@ -5105,6 +5112,13 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
     if (mcpConfig) {
       try {
         mcpRuntime = prepareMcpRuntime(parsed.agent, mcpConfig.config, env, cwd);
+        command = buildAttemptCommand(initialBilling.env, nativeOptions);
+      } catch (error) {
+        throw toCliError(error);
+      }
+    } else if (allow === "none" && parsed.agent === "antigravity") {
+      try {
+        mcpRuntime = prepareAntigravityToolFreeRuntime(env, cwd);
         command = buildAttemptCommand(initialBilling.env, nativeOptions);
       } catch (error) {
         throw toCliError(error);

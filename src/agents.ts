@@ -36,7 +36,7 @@ const claudeReadOnlyTools = "Read,Grep,Glob,LS,WebFetch,WebSearch";
 // skips whatever could add tools back (user/project settings, MCP servers, hooks, skills, plugins).
 // Claude is left with no tools. Codex has no switch for two built-ins: apply_patch (refused by the read-only
 // sandbox) and its script sandbox (no filesystem, process or network access).
-const toolFreeAgents: AgentName[] = ["claude", "codex"];
+const toolFreeAgents: AgentName[] = ["claude", "codex", "antigravity"];
 const mcpOnlyAgents: AgentName[] = ["claude", "codex", "antigravity"];
 const outputSchemaAgents: AgentName[] = ["claude", "codex", "antigravity"];
 const claudeNoToolsArgs = [
@@ -427,7 +427,7 @@ function withAntigravityEffort(args: string[], effort: ReasoningEffort | undefin
 }
 
 function withAntigravityAllow(args: string[], allow: AllowMode | undefined, settingsFile?: string): string[] {
-  if (allow === "mcp") {
+  if (allow === "none" || allow === "mcp") {
     return [
       ...args,
       "--no-server",

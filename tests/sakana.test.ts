@@ -492,7 +492,7 @@ test("hardens Sakana pragma stripping, activity failure states, symlinks, sessio
     for (const [argv, pattern] of [
       [["sakana", "--fast", "--prompt", "hi", "--print-command"], /--fast is supported only by claude and codex/],
       [["sakana", "--profile", "p", "--prompt", "hi", "--print-command"], /--profile is supported only by codex/],
-      [["sakana", "--allow", "none", "--prompt", "hi", "--print-command"], /--allow none is supported only by claude and codex/],
+      [["sakana", "--allow", "none", "--prompt", "hi", "--print-command"], /--allow none is supported only by claude, codex, and antigravity/],
       [["sakana", "--output-schema", schemaPath, "--prompt", "hi", "--print-command"], /--output-schema can only be used with one-shot claude, codex, or antigravity runs/],
     ] as const) {
       const err: string[] = [];

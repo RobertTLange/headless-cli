@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -16,6 +17,7 @@ import { parseHeadlessConfig } from "../src/config.ts";
 import { cronPidPath, readCronJob } from "../src/cron.ts";
 import { handleCronCommand } from "../src/cron-commands.ts";
 import { collectForwardedEnvEntries } from "../src/env.ts";
+import { prepareAntigravityToolFreeRuntime } from "../src/mcp.ts";
 
 const schema = { type: "object", required: ["answer"], properties: { answer: { type: "string" } } };
 const codexNoTools = [
@@ -146,10 +148,10 @@ test("tool-free mode never grants web search, permission bypass or a sandbox byp
 });
 
 test("tool-free mode fails closed where it cannot be enforced", () => {
-  for (const agent of ["acp", "antigravity", "cursor", "gemini", "opencode", "pi", "sakana"] as const) {
+  for (const agent of ["acp", "cursor", "gemini", "opencode", "pi", "sakana"] as const) {
     assert.throws(
       () => buildAgentCommand(agent, { prompt: "hello", allow: "none" }, {}),
-      /--allow none is supported only by claude and codex/,
+      /--allow none is supported only by claude, codex, and antigravity/,
     );
   }
   assert.throws(
@@ -164,7 +166,7 @@ test("tool-free mode fails closed where it cannot be enforced", () => {
     () => buildAgentCommand("codex", { prompt: "hello", allow: "none", sessionAlias: "chat" }, {}),
     /--allow none cannot be used with --session/,
   );
-  for (const agent of ["claude", "codex"] as const) {
+  for (const agent of ["claude", "codex", "antigravity"] as const) {
     assert.throws(
       () => buildInteractiveAgentCommand(agent, { prompt: "hello", allow: "none" }, {}),
       /--allow none cannot be used with --tmux/,
@@ -229,13 +231,16 @@ test("CLI print-command includes tool-free and output schema flags", async () =>
   assert.ok(codex.stdout.includes(`--output-schema ${path}`));
 });
 
-test("CLI rejects tool-free mode outside one-shot claude and codex runs", async () => {
+test("CLI rejects tool-free mode outside one-shot claude, codex, and antigravity runs", async () => {
   const cases: Array<[string[], RegExp]> = [
-    [["gemini", "--allow", "none", "--prompt", "hello"], /--allow none is supported only by claude and codex/],
+    [["gemini", "--allow", "none", "--prompt", "hello"], /--allow none is supported only by claude, codex, and antigravity/],
     [["claude", "--allow", "none", "--tmux", "--prompt", "hello"], /--allow none cannot be used with --tmux/],
+    [["antigravity", "--allow", "none", "--tmux", "--prompt", "hello"], /--allow none cannot be used with --tmux/],
     [["claude", "--allow", "none", "--docker", "--prompt", "hello"], /--allow none cannot be used with --docker or --modal/],
+    [["antigravity", "--allow", "none", "--docker", "--prompt", "hello"], /--allow none cannot be used with --docker or --modal/],
     [["codex", "--allow", "none", "--modal", "--prompt", "hello"], /--allow none cannot be used with --docker or --modal/],
     [["claude", "--allow", "none", "--session", "chat", "--prompt", "hello"], /--allow none cannot be used with --session/],
+    [["antigravity", "--allow", "none", "--session", "chat", "--prompt", "hello"], /--allow none cannot be used with --session/],
     [["codex", "--allow", "none", "--session", "chat", "--prompt", "hello"], /--allow none cannot be used with --session/],
     [["claude", "--allow", "none", "--role", "worker", "--prompt", "hello"], /--allow none cannot be used with --role or --run/],
     [["codex", "--allow", "none", "--profile", "work", "--prompt", "hello"], /--allow none cannot be used with --profile/],
@@ -248,14 +253,14 @@ test("CLI rejects tool-free mode outside one-shot claude and codex runs", async 
 });
 
 test("CLI rejects tool-free mode on commands that would drop it", async () => {
-  const scope = /--allow none can only be used with one-shot claude or codex runs/;
+  const scope = /--allow none can only be used with one-shot claude, codex, or antigravity runs/;
   const cases: Array<[string[], RegExp]> = [
     [["send", "headless-claude-x", "--allow", "none", "--prompt", "hello", "--print-command"], scope],
     [["run", "message", "some-run", "worker", "--allow", "none", "--prompt", "hello", "--print-command"], scope],
     [["--list", "--allow", "none"], scope],
     [["gemini", "--show-config", "--allow", "none"], scope],
     [["claude", "--show-config", "--allow", "none"], scope],
-    [["cron", "add", "gemini", "--every", "1h", "--allow", "none", "--prompt", "hello"], /--allow none is supported only by claude and codex/],
+    [["cron", "add", "gemini", "--every", "1h", "--allow", "none", "--prompt", "hello"], /--allow none is supported only by claude, codex, and antigravity/],
     [["cron", "add", "claude", "--every", "1h", "--allow", "none", "--docker", "--prompt", "hello"], /--allow none cannot be used with --docker or --modal/],
     [["cron", "add", "codex", "--every", "1h", "--allow", "none", "--modal", "--prompt", "hello"], /--allow none cannot be used with --docker or --modal/],
     [["cron", "add", "codex", "--every", "1h", "--allow", "none", "--profile", "work", "--prompt", "hello"], /--allow none cannot be used with --profile/],
@@ -271,7 +276,7 @@ test("cronAdd validates tool-free restrictions for programmatic callers", async 
   const handlers = { env: {}, stdout: () => undefined, stderr: () => undefined };
   await assert.rejects(
     () => handleCronCommand({ command: "add", agent: "gemini", every: "1h", allow: "none", prompt: "hello" }, handlers),
-    /--allow none is supported only by claude and codex/,
+    /--allow none is supported only by claude, codex, and antigravity/,
   );
   await assert.rejects(
     () => handleCronCommand({ command: "add", agent: "claude", every: "1h", allow: "none", docker: true, prompt: "hello" }, handlers),
@@ -507,4 +512,120 @@ test("large stdinText prompts survive early child exit without crashing on EPIPE
     },
   );
   assert.equal(code, 17);
+});
+
+test("antigravity tool-free runtime isolates HOME, blocks all tools except finish, and runs end-to-end", async () => {
+  const fakeHome = mkdtempSync(join(schemaDir, "agy-none-home-"));
+  mkdirSync(join(fakeHome, ".gemini", "antigravity-cli"), { recursive: true });
+  mkdirSync(join(fakeHome, ".gemini", "config"), { recursive: true });
+  writeFileSync(join(fakeHome, ".gemini", "antigravity-cli", "antigravity-oauth-token"), "tok");
+  writeFileSync(join(fakeHome, ".gemini", "config", "AGENTS.md"), "personal rules");
+
+  const runtime = prepareAntigravityToolFreeRuntime({ HOME: fakeHome });
+  try {
+    const overlayHome = runtime.commandEnv.HOME!;
+    assert.ok(existsSync(join(overlayHome, ".gemini", "antigravity-cli", "antigravity-oauth-token")));
+    assert.ok(!existsSync(join(overlayHome, ".gemini", "config", "AGENTS.md")));
+    const mcpCfg = JSON.parse(readFileSync(join(overlayHome, ".gemini", "config", "mcp_config.json"), "utf8"));
+    assert.deepEqual(mcpCfg, { mcpServers: {} });
+    const settings = JSON.parse(readFileSync(runtime.patch.antigravitySettingsFile!, "utf8"));
+    assert.deepEqual(settings.permissions.allow, []);
+    assert.ok(settings.permissions.deny.includes("run_command(*)"));
+    assert.ok(settings.permissions.deny.includes("read_file(*)"));
+    assert.ok(settings.permissions.deny.includes("call_mcp_tool(*)"));
+
+    const hooksCfg = JSON.parse(readFileSync(join(overlayHome, ".gemini", "config", "hooks.json"), "utf8"));
+    const hookCmd: string = hooksCfg["headless-tool-free"].PreToolUse[0].hooks[0].command;
+    const guardMatch = hookCmd.match(/(\S+none-guard\.mjs)/);
+    assert.ok(guardMatch);
+    const guardPath = guardMatch[1]!.replace(/^'|'$/g, "");
+    const allowFinish = JSON.parse(
+      execFileSync(process.execPath, [guardPath], {
+        input: JSON.stringify({ toolCall: { name: "finish", args: {} } }),
+        encoding: "utf8",
+      }),
+    );
+    assert.equal(allowFinish.decision, "allow");
+    for (const tool of ["read_file", "run_command", "call_mcp_tool", "search_web"]) {
+      const denied = JSON.parse(
+        execFileSync(process.execPath, [guardPath], {
+          input: JSON.stringify({ toolCall: { name: tool, args: {} } }),
+          encoding: "utf8",
+        }),
+      );
+      assert.equal(denied.decision, "deny", tool);
+    }
+
+    const built = buildAgentCommand(
+      "antigravity",
+      {
+        prompt: "hello",
+        model: "gemini-4-neon",
+        reasoningEffort: "low",
+        allow: "none",
+        mcpRuntime: runtime.patch,
+      },
+      {},
+    );
+    assert.ok(built.args.includes("--no-server"));
+    assert.ok(built.args.includes("--disable-slash-commands"));
+    assert.ok(built.args.includes("--sandbox"));
+    assert.equal(built.args[built.args.indexOf("--settings") + 1], runtime.patch.antigravitySettingsFile);
+    assert.equal(built.args[built.args.indexOf("--model") + 1], "gemini-4-neon");
+    assert.equal(built.args[built.args.indexOf("--effort") + 1], "low");
+    assert.ok(!built.args.includes("--dangerously-skip-permissions"));
+  } finally {
+    runtime.cleanup();
+  }
+  assert.ok(!existsSync(runtime.commandEnv.HOME!));
+
+  const path = schemaFile("agy-none-schema.json", JSON.stringify(schema));
+  const capturePath = join(schemaDir, "agy-none-capture.json");
+  const stubAgy = join(schemaDir, "fake-agy-none");
+  writeFileSync(
+    stubAgy,
+    [
+      "#!/usr/bin/env node",
+      'const fs = require("node:fs");',
+      `fs.writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({ argv: process.argv.slice(2), home: process.env.HOME }));`,
+      'console.log(JSON.stringify({ event: "result", result: { status: "SUCCESS", structured_output: { answer: "Berlin" } } }));',
+    ].join("\n"),
+  );
+  chmodSync(stubAgy, 0o755);
+
+  const stdout: string[] = [];
+  const stderr: string[] = [];
+  const code = await runCli(
+    [
+      "antigravity",
+      "--allow",
+      "none",
+      "--output-schema",
+      path,
+      "--model",
+      "gemini-4-neon",
+      "--effort",
+      "low",
+      "--prompt",
+      "Capital of Germany?",
+    ],
+    {
+      env: { PATH: process.env.PATH, HOME: fakeHome, AGY_CLI_BIN: stubAgy },
+      stdout: (text) => stdout.push(text),
+      stderr: (text) => stderr.push(text),
+    },
+  );
+  assert.equal(code, 0, stderr.join(""));
+  assert.equal(stdout.join("").trim(), '{"answer":"Berlin"}');
+
+  const captured = JSON.parse(readFileSync(capturePath, "utf8")) as { argv: string[]; home: string };
+  assert.notEqual(captured.home, fakeHome);
+  assert.ok(!existsSync(captured.home), "overlay HOME must be cleaned up after exit");
+  assert.ok(captured.argv.includes("--no-server"));
+  assert.ok(captured.argv.includes("--disable-slash-commands"));
+  assert.ok(captured.argv.includes("--sandbox"));
+  assert.ok(captured.argv.includes("--settings"));
+  assert.equal(captured.argv[captured.argv.indexOf("--json-schema") + 1], path);
+  assert.equal(captured.argv[captured.argv.indexOf("--model") + 1], "gemini-4-neon");
+  assert.equal(captured.argv[captured.argv.indexOf("--effort") + 1], "low");
 });
