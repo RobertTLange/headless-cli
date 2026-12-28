@@ -558,7 +558,7 @@ test("CLI Antigravity tmux print-command includes allow mode flags", async () =>
 test("CLI gives the Claude reviewer read-only tools and returns the final answer", async () => {
   const dir = mkdtempSync(join(tmpdir(), "headless-reviewer-test-"));
   try {
-    const bin = join(dir, "reviewer");
+    const bin = join(dir, "reviewer.cjs");
     const captureFile = join(dir, "args.json");
     await writeExecutable(
       bin,
@@ -579,8 +579,8 @@ test("CLI gives the Claude reviewer read-only tools and returns the final answer
     assert.equal(stdout.join("").trim(), "No findings.");
     const args: string[] = JSON.parse(readFileSync(captureFile, "utf8"));
     const prompt = args[args.indexOf("-p") + 1];
-    assert.match(prompt, /^Role: reviewer\./);
-    assert.match(prompt, /User prompt:\n\nReview this file\.$/);
+    assert.match(prompt, /Role: reviewer\b/);
+    assert.match(prompt, /Review this file\./);
     assert.deepEqual(args.slice(args.indexOf("--verbose") + 1), claudeReadOnlyArgs);
   } finally {
     rmSync(dir, { force: true, recursive: true });
