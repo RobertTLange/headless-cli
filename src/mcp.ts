@@ -383,7 +383,9 @@ console.log(JSON.stringify({ decision: "deny", reason: "Blocked by headless --al
 }
 
 function buildAntigravitySettings(config: McpConfig, mcpDirReal: string): Record<string, unknown> {
-  const allow: string[] = [];
+  // MCP tools such as browser_navigate take URL arguments that trigger agy's execute_url/read_url
+  // permission checks. Built-in web/browser tools remain hard-denied below and by PreToolUse.
+  const allow: string[] = ["execute_url(*)", "read_url(*)"];
   const deny: string[] = [...ANTIGRAVITY_DENIED_RULES];
   for (const [name, spec] of Object.entries(config.mcpServers)) {
     allow.push(`read_file(${mcpDirReal}/${name}/**)`);
