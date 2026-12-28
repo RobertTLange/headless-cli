@@ -295,7 +295,7 @@ mkdir -p ~/.headless
 cp config.toml.example ~/.headless/config.toml
 ```
 
-Supported general keys under `[general]` are `timeout_seconds`, `default_agent`, `coordination`, `run_status_interval_ms`, and `list_waiting_after_ms`. Supported agent sections are `[agents.antigravity]`, `[agents.claude]`, `[agents.codex]`, `[agents.cursor]`, `[agents.gemini]`, `[agents.opencode]`, `[agents.pi]`, and `[agents.sakana]`; supported agent keys are `model` and `reasoning_effort`. Antigravity passes `model` through to `agy --model` and `reasoning_effort` through to `agy --effort`. ACP backend selection is controlled by `--acp-agent`, `--acp-command`, and the ACP environment variables rather than model defaults.
+Supported general keys under `[general]` are `timeout_seconds`, `default_agent`, `coordination`, `run_status_interval_ms`, and `list_waiting_after_ms`. Supported agent sections are `[agents.acp]`, `[agents.antigravity]`, `[agents.claude]`, `[agents.codex]`, `[agents.cursor]`, `[agents.gemini]`, `[agents.opencode]`, `[agents.pi]`, and `[agents.sakana]`; supported agent keys are `model` and `reasoning_effort`. Antigravity passes `model` through to `agy --model` and `reasoning_effort` through to `agy --effort`. For ACP, `[agents.acp]` supports `model` (applied through the ACP `model` session config option in one-shot runs), while backend selection is controlled by `--acp-agent`, `--acp-command`, and the ACP environment variables.
 
 Precedence:
 

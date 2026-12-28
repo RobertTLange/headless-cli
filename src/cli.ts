@@ -3832,9 +3832,30 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
     return 0;
   }
   if (argv[0] === "acp-client") {
-    const separator = argv.indexOf("--", 1);
-    const commandParts = separator >= 0 ? argv.slice(separator + 1) : argv.slice(1);
-    const adapterArgs = separator >= 0 ? argv.slice(1, separator) : [];
+    let index = 1;
+    let model: string | undefined;
+    while (index < argv.length) {
+      const token = argv[index]!;
+      if (token === "--") {
+        index += 1;
+        break;
+      }
+      if (token === "--model") {
+        if (index + 1 >= argv.length) {
+          stderr("headless: ACP adapter --model requires a value\n");
+          return 2;
+        }
+        model = argv[index + 1];
+        index += 2;
+        continue;
+      }
+      if (token.startsWith("-")) {
+        stderr(`headless: ACP adapter unknown option: ${token}\n`);
+        return 2;
+      }
+      break;
+    }
+    const commandParts = argv.slice(index);
     const command = commandParts[0];
     if (!command) {
       stderr("headless: ACP adapter missing server command\n");
@@ -3846,7 +3867,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
       prompt,
       env,
       allow: env.HEADLESS_ACP_ALLOW === "read-only" ? "read-only" : undefined,
-      model: adapterArgs[0] === "--model" ? adapterArgs[1] : undefined,
+      model,
       stdout,
       stderr,
     });
@@ -4749,6 +4770,9 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
       );
       if (reasoningWarning) {
         stderr(reasoningWarning);
+      }
+      if (parsed.agent === "acp" && configuredDefaults.model) {
+        stderr("headless: --model is not supported by acp in tmux mode and was ignored\n");
       }
       const tmuxCommands = buildTmuxCommands(
         parsed.agent,

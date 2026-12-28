@@ -25,6 +25,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   if (method === "session/new") send({ id, result: { sessionId: "s1", ...(configOptions ? { configOptions } : {}) } });
   if (method === "session/set_config_option") {
     if (onSet === "reject") return send({ id, error: { code: -32602, message: "model is disabled by policy" } });
+    if (onSet === "empty") return send({ id, result: {} });
     if (onSet !== "ignore") configOptions.find((option) => option.id === params.configId).currentValue = params.value;
     send({ id, result: { configOptions } });
   }
@@ -62,7 +63,7 @@ function modelOption(overrides: Record<string, unknown> = {}): Record<string, un
 
 interface Scenario {
   configOptions?: Record<string, unknown>[];
-  onSet?: "reject" | "ignore";
+  onSet?: "reject" | "ignore" | "empty";
 }
 
 // The server command may carry flags that look like the adapter's own.
@@ -158,11 +159,69 @@ test("ACP runs without --model leave the agent's model alone", async () => {
   assert.deepEqual(result.methods, [...setup, "session/prompt"]);
 });
 
+test("ACP skips session/set_config_option when the requested model is already active", async () => {
+  const result = await runAcp({ configOptions: [modelOption()] }, ["--model", "default-model"]);
+
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(result.methods, [...setup, "session/prompt"]);
+});
+
+test("ACP adapter parses --model values that match the -- separator", async () => {
+  const selector = modelOption({
+    options: [
+      { value: "default-model", name: "Default" },
+      { value: "--", name: "Dashes" },
+    ],
+  });
+  const result = await runAcp({ configOptions: [selector] }, ["--model", "--"]);
+
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(result.configRequest, { sessionId: "s1", configId: "model", value: "--" });
+  assert.deepEqual(result.serverArgs, serverArgs);
+});
+
+test("ACP adapter rejects malformed adapter flags", async () => {
+  const missingStderr: string[] = [];
+  const missingCode = await runCli(["acp-client", "--model"], {
+    stderr: (text) => missingStderr.push(text),
+  });
+  assert.equal(missingCode, 2);
+  assert.match(missingStderr.join(""), /ACP adapter --model requires a value/);
+
+  const unknownStderr: string[] = [];
+  const unknownCode = await runCli(["acp-client", "--bogus", "--", "echo"], {
+    stderr: (text) => unknownStderr.push(text),
+  });
+  assert.equal(unknownCode, 2);
+  assert.match(unknownStderr.join(""), /ACP adapter unknown option: --bogus/);
+});
+
+test("ACP tmux warns when --model is ignored", async () => {
+  const stdout: string[] = [];
+  const stderr: string[] = [];
+  const code = await runCli(
+    ["acp", "--tmux", "--acp-command", "example-acp", "--model", "other-model", "--prompt", "hello", "--print-command"],
+    {
+      stdout: (text) => stdout.push(text),
+      stderr: (text) => stderr.push(text),
+    },
+  );
+
+  assert.equal(code, 0);
+  assert.match(stderr.join(""), /--model is not supported by acp in tmux mode and was ignored/);
+});
+
 const failures: { name: string; scenario: Scenario; error: RegExp; sent: string[] }[] = [
   {
     name: "ACP run stops before the prompt when the model is not offered",
     scenario: { configOptions: [modelOption({ options: [{ value: "default-model", name: "Default" }] })] },
     error: /does not offer model other-model; available: default-model/,
+    sent: [],
+  },
+  {
+    name: "ACP run stops before the prompt when the model selector offers no models",
+    scenario: { configOptions: [modelOption({ options: [] })] },
+    error: /does not offer model other-model; no models are available/,
     sent: [],
   },
   {
@@ -181,6 +240,12 @@ const failures: { name: string; scenario: Scenario; error: RegExp; sent: string[
     name: "ACP run stops before the prompt when the agent keeps another model",
     scenario: { configOptions: [modelOption()], onSet: "ignore" },
     error: /kept model default-model instead of other-model/,
+    sent: ["session/set_config_option"],
+  },
+  {
+    name: "ACP run stops cleanly when session/set_config_option omits configOptions",
+    scenario: { configOptions: [modelOption()], onSet: "empty" },
+    error: /kept model unknown instead of other-model/,
     sent: ["session/set_config_option"],
   },
 ];

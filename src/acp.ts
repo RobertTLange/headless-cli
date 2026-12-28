@@ -223,7 +223,12 @@ async function applyModel(
     selector.options.flatMap((entry) => ("options" in entry ? entry.options.map((option) => option.value) : [entry.value])),
   );
   if (!offered.has(model)) {
-    throw new Error(`ACP agent does not offer model ${model}; available: ${[...offered].join(", ")}`);
+    const available = [...offered].join(", ");
+    throw new Error(
+      available
+        ? `ACP agent does not offer model ${model}; available: ${available}`
+        : `ACP agent does not offer model ${model}; no models are available`,
+    );
   }
   if (selector.currentValue === model) return;
   const updated = await connection.setSessionConfigOption({
@@ -231,7 +236,8 @@ async function applyModel(
     configId: selector.id,
     value: model,
   });
-  const current = updated.configOptions.find((option: acp.SessionConfigOption) => option.id === selector.id)?.currentValue;
+  const updatedOptions = Array.isArray(updated?.configOptions) ? updated.configOptions : [];
+  const current = updatedOptions.find((option: acp.SessionConfigOption) => option.id === selector.id)?.currentValue;
   if (current !== model) {
     throw new Error(`ACP agent kept model ${current ?? "unknown"} instead of ${model}`);
   }
